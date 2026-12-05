@@ -1,0 +1,93 @@
+@import "tailwindcss";
+
+:root {
+  --font-display: 'Lora', Georgia, serif;
+  --font-sans: 'Be Vietnam Pro', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+  --surface-bg: #faf7f2;
+  --surface-card: #ffffff;
+  --surface-muted: #f2ede3;
+  --surface-elevated: #fffdf9;
+  --border-subtle: #e5ddd0;
+  --border-strong: #cfc3b0;
+
+  --ink-primary: #1d2320;
+  --ink-secondary: #434d47;
+  --ink-muted: #6c7670;
+
+  --accent-primary: #0f5257;
+  --accent-primary-hover: #0b3f43;
+  --accent-warm: #c85a32;
+  --accent-tint: rgba(15, 82, 87, 0.08);
+
+  --status-success: #15803d;
+  --status-success-bg: rgba(21, 128, 61, 0.09);
+  --status-error: #b91c1c;
+  --status-error-bg: rgba(185, 28, 28, 0.09);
+  --status-warn: #b45309;
+  --status-warn-bg: rgba(180, 83, 9, 0.1);
+}
+
+html.dark {
+  --surface-bg: #131716;
+  --surface-card: #1b201f;
+  --surface-muted: #242a28;
+  --surface-elevated: #202625;
+  --border-subtle: #2f3835;
+  --border-strong: #43504c;
+
+  --ink-primary: #ede9df;
+  --ink-secondary: #c9c4b8;
+  --ink-muted: #939b96;
+
+  --accent-primary: #2a9d8f;
+  --accent-primary-hover: #21867a;
+  --accent-warm: #e07a5f;
+  --accent-tint: rgba(42, 157, 143, 0.14);
+
+  --status-success: #4ade80;
+  --status-success-bg: rgba(74, 222, 128, 0.12);
+  --status-error: #f87171;
+  --status-error-bg: rgba(248, 113, 113, 0.12);
+  --status-warn: #fbbf24;
+  --status-warn-bg: rgba(251, 191, 36, 0.12);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-sans);
+  background-color: var(--surface-bg);
+  background-image: radial-gradient(
+    rgba(15, 82, 87, 0.045) 1px,
+    transparent 1px
+  );
+  background-size: 24px 24px;
+  color: var(--ink-primary);
+  -webkit-font-smoothing: antialiased;
+}
+
+html.dark body {
+  background-image: radial-gradient(
+    rgba(237, 233, 223, 0.04) 1px,
+    transparent 1px
+  );
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono {
+  font-family: var(--font-mono);
+}
+
+.katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.25rem 0;
+}
