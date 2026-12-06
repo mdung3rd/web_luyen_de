@@ -148,14 +148,73 @@ function salvageCompleteItems(raw: string): unknown[] {
   return salvaged;
 }
 
+function sanitizeJsonText(raw: string): string {
+  // Escape raw control chars & lone backslashes inside JSON string literals,
+  // and remove trailing commas before } or ].
+  let out = '';
+  let inString = false;
+  let i = 0;
+
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (!inString) {
+      if (ch === '"') inString = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '\\') {
+      const next = raw[i + 1];
+      if (
+        next &&
+        ('"\\/bfnrt'.includes(next) ||
+          (next === 'u' && /^[0-9a-fA-F]{4}$/.test(raw.slice(i + 2, i + 6))))
+      ) {
+        out += ch + next;
+        i += 2;
+      } else {
+        // Double-escape lone LaTeX backslashes like \mathrm or \rightarrow
+        out += '\\\\';
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = false;
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '\n') {
+      out += '\\n';
+    } else if (ch === '\r') {
+      out += '\\r';
+    } else if (ch === '\t') {
+      out += '\\t';
+    } else if (ch.charCodeAt(0) < 0x20) {
+      out += ' ';
+    } else {
+      out += ch;
+    }
+    i += 1;
+  }
+
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
 export function parseQuizBatchResponse(
   rawText: string,
   idPrefix?: string,
 ): { questions: QuizQuestion[]; insufficient: boolean } {
-  const unfenced = rawText
-    .replace(/^\s*```(?:json)?\s*/i, '')
-    .replace(/\s*```\s*$/, '')
-    .trim();
+  const unfenced = sanitizeJsonText(
+    rawText
+      .replace(/^\s*```(?:json)?\s*/i, '')
+      .replace(/\s*```\s*$/, '')
+      .trim(),
+  );
 
   const candidates = findJsonCandidates(unfenced);
   let parsed: unknown;

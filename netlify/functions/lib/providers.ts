@@ -332,7 +332,15 @@ async function callOpenAiCompatible(
   if (response.ok) {
     const ctype = response.headers.get('content-type')?.toLowerCase() ?? '';
     if (ctype.includes('text/event-stream')) {
-      return readSseOpenAiResponse(response, config.model);
+      const streamed = await readSseOpenAiResponse(response, config.model);
+      if (streamed.text.trim()) {
+        return streamed;
+      }
+      // Fallback once to non-streaming if proxy returned an empty SSE stream
+      const fallbackBody = { ...body };
+      delete fallbackBody.stream;
+      delete fallbackBody.stream_options;
+      response = await send(fallbackBody);
     }
   }
 

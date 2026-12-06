@@ -2,13 +2,16 @@ import { useMemo, useRef, useState } from 'react';
 import {
   Award,
   BookOpen,
+  Check,
   Clock,
   Download,
   FileQuestion,
   History,
+  Loader2,
   Play,
   RotateCcw,
   Search,
+  Share2,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -23,6 +26,7 @@ interface LibraryViewProps {
   onDeleteQuiz: (id: string) => void;
   onDeleteAttempt: (id: string) => void;
   onImportQuizzes: (imported: QuizSet[]) => void;
+  onShareQuiz: (quiz: QuizSet) => Promise<string>;
   onGoCreate: () => void;
 }
 
@@ -46,6 +50,7 @@ export default function LibraryView({
   onDeleteQuiz,
   onDeleteAttempt,
   onImportQuizzes,
+  onShareQuiz,
   onGoCreate,
 }: LibraryViewProps) {
   const [section, setSection] = useState<'quizzes' | 'attempts'>('quizzes');
@@ -53,7 +58,29 @@ export default function LibraryView({
   const [search, setSearch] = useState('');
   const [feedback, setFeedback] = useState('');
   const [feedbackError, setFeedbackError] = useState(false);
+  const [sharingQuizId, setSharingQuizId] = useState<string | null>(null);
+  const [copiedQuizId, setCopiedQuizId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleShare = async (quiz: QuizSet) => {
+    setSharingQuizId(quiz.id);
+    try {
+      const url = await onShareQuiz(quiz);
+      setCopiedQuizId(quiz.id);
+      setFeedback(`Đã sao chép đường dẫn chia sẻ: ${url}`);
+      setFeedbackError(false);
+      window.setTimeout(() => {
+        setCopiedQuizId((curr) => (curr === quiz.id ? null : curr));
+      }, 2800);
+    } catch (err) {
+      setFeedback(
+        err instanceof Error ? err.message : 'Không thể tạo đường dẫn chia sẻ.',
+      );
+      setFeedbackError(true);
+    } finally {
+      setSharingQuizId(null);
+    }
+  };
 
   const subjects = useMemo(
     () => [
@@ -295,6 +322,21 @@ export default function LibraryView({
                       className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-primary-hover)]"
                     >
                       <Play size={14} /> Làm đề
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleShare(quiz)}
+                      disabled={sharingQuizId === quiz.id}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent-primary)] bg-[var(--accent-tint)] px-3 py-1.5 text-xs font-semibold text-[var(--accent-primary)] hover:opacity-90 disabled:opacity-60"
+                    >
+                      {sharingQuizId === quiz.id ? (
+                        <Loader2 size={14} className="animate-spin" />
+                      ) : copiedQuizId === quiz.id ? (
+                        <Check size={14} className="text-[var(--status-success)]" />
+                      ) : (
+                        <Share2 size={14} />
+                      )}
+                      {copiedQuizId === quiz.id ? 'Đã chép link!' : 'Chia sẻ link'}
                     </button>
                     <button
                       type="button"

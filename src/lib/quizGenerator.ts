@@ -245,18 +245,29 @@ export async function generateQuizFromSources(
         ocrText = await runLocalOcr(image.dataUrl);
         await setCachedOcr(image.sha256, ocrText);
       } else {
-        const result = await callAiEndpoint<AiOcrResponse>(
-          {
-            action: 'ocr',
-            providerConfig: options.providerConfig,
-            payload: { imageDataUrl: image.dataUrl, fileName: image.label },
-          },
-          options.signal,
-        );
-        ocrText = result.text;
-        usage = addUsage(usage, result.usage);
-        addSessionTokenUsage(result.usage);
-        await setCachedOcr(image.sha256, ocrText);
+        try {
+          const result = await callAiEndpoint<AiOcrResponse>(
+            {
+              action: 'ocr',
+              providerConfig: options.providerConfig,
+              payload: { imageDataUrl: image.dataUrl, fileName: image.label },
+            },
+            options.signal,
+            2,
+          );
+          ocrText = result.text;
+          usage = addUsage(usage, result.usage);
+          addSessionTokenUsage(result.usage);
+          await setCachedOcr(image.sha256, ocrText);
+        } catch (err) {
+          // If we already have substantial extracted text (e.g., 33-page PDF with 1 diagram page),
+          // skip a single failing diagram image gracefully instead of aborting the whole quiz.
+          if (combinedText.trim().length >= 300) {
+            ocrText = '';
+          } else {
+            throw err;
+          }
+        }
       }
 
       completedImages += 1;
@@ -279,7 +290,7 @@ export async function generateQuizFromSources(
   }
 
   combinedText = normalizeExtractedText(combinedText);
-  const chunks = splitIntoSemanticChunks(combinedText, 5400);
+  const chunks = splitIntoSemanticChunks(combinedText, 6400);
   if (!chunks.length) {
     throw new Error('Không đọc được nội dung chữ nào từ tài liệu để tạo câu hỏi.');
   }
@@ -292,6 +303,7 @@ export async function generateQuizFromSources(
   );
   const questions: QuizQuestion[] = [];
   let insufficientSource = false;
+  let lastBatchError: unknown;
   const stemsByChunk = new Map<number, Set<string>>();
   const exactQuestions = new Set<string>();
 
@@ -311,39 +323,48 @@ export async function generateQuizFromSources(
       tokensUsed: usage.totalTokens,
     });
 
-    const response = await callAiEndpoint<AiGenerateResponse>(
-      {
-        action: 'generate',
-        providerConfig: options.providerConfig,
-        payload: {
-          chunkText: batch.chunkText,
-          count: batch.count,
-          difficulty: options.difficulty,
-          difficultyCounts: batch.difficultyCounts,
-          language: options.language,
-          avoidStems: [...avoidStems],
-          subjectHint: options.subject.trim() || undefined,
+    try {
+      const response = await callAiEndpoint<AiGenerateResponse>(
+        {
+          action: 'generate',
+          providerConfig: options.providerConfig,
+          payload: {
+            chunkText: batch.chunkText,
+            count: batch.count,
+            difficulty: options.difficulty,
+            difficultyCounts: batch.difficultyCounts,
+            language: options.language,
+            avoidStems: [...avoidStems],
+            subjectHint: options.subject.trim() || undefined,
+          },
         },
-      },
-      options.signal,
-    );
+        options.signal,
+        2,
+      );
 
-    usage = addUsage(usage, response.usage);
-    addSessionTokenUsage(response.usage);
-    if (response.insufficient) insufficientSource = true;
+      usage = addUsage(usage, response.usage);
+      addSessionTokenUsage(response.usage);
+      if (response.insufficient) insufficientSource = true;
 
-    for (const question of response.questions) {
-      const exact = question.question.trim().toLowerCase();
-      const signature = extractStemSignature(question.question);
-      if (exactQuestions.has(exact) || (signature && avoidStems.has(signature))) {
-        continue;
+      for (const question of response.questions) {
+        const exact = question.question.trim().toLowerCase();
+        const signature = extractStemSignature(question.question);
+        if (exactQuestions.has(exact) || (signature && avoidStems.has(signature))) {
+          continue;
+        }
+        exactQuestions.add(exact);
+        if (signature) avoidStems.add(signature);
+        questions.push({
+          ...question,
+          id: `q-${questions.length + 1}-${question.id}`,
+        });
       }
-      exactQuestions.add(exact);
-      if (signature) avoidStems.add(signature);
-      questions.push({
-        ...question,
-        id: `q-${questions.length + 1}-${question.id}`,
-      });
+    } catch (err) {
+      if (options.signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        throw err;
+      }
+      lastBatchError = err;
+      // Preserve questions already generated from earlier batches and continue!
     }
 
     options.onProgress?.({
@@ -356,6 +377,9 @@ export async function generateQuizFromSources(
 
   const selectedQuestions = questions.slice(0, options.questionCount);
   if (selectedQuestions.length === 0) {
+    if (lastBatchError instanceof Error) {
+      throw lastBatchError;
+    }
     throw new Error(
       'Tài liệu chưa đủ dữ kiện rõ ràng để tạo câu hỏi bám sát nội dung.',
     );

@@ -24,6 +24,11 @@ import {
   parseImportedQuizzesJson,
 } from '../src/lib/storage';
 import { parseAiEndpointResponse } from '../src/lib/quizGenerator';
+import { extractShareIdFromLocation } from '../src/lib/shareQuiz';
+import {
+  handleQuizzesRequest,
+  type BlobStoreLike,
+} from '../netlify/functions/quizzes';
 import type { QuizSet } from '../src/types/ai';
 
 afterEach(() => {
@@ -177,6 +182,14 @@ describe('prompts', () => {
     expect(parsed.questions).toHaveLength(1);
     expect(parsed.questions[0].question).toBe('Câu 1?');
     expect(parsed.questions[0].correctIndex).toBe(2);
+  });
+
+  it('sanitizes unescaped LaTeX backslashes and raw newlines inside JSON strings', () => {
+    const messy =
+      '{"insufficient":false,"items":[{"q":"Công thức nào đúng?","o":["$2\\mathrm{nm}$","$3\\rightarrow 4$","A","B"],"a":0,"d":1,"e":"Dòng 1\nDòng 2","r":"$2\\mathrm{nm}$",}]}';
+    const parsed = parseQuizBatchResponse(messy, 'san');
+    expect(parsed.questions).toHaveLength(1);
+    expect(parsed.questions[0].options[0]).toContain('\\mathrm{nm}');
   });
 });
 
@@ -445,5 +458,70 @@ describe('NDJSON streaming response parser', () => {
 
     expect(res.text).toBe('{"ok":true}');
     expect(res.usage.totalTokens).toBe(10);
+  });
+});
+
+describe('shared quiz links API', () => {
+  it('publishes and retrieves a shared quiz while stripping tokenUsage', async () => {
+    const mem = new Map<string, QuizSet>();
+    const store: BlobStoreLike = {
+      getJson: async (k) => mem.get(k) ?? null,
+      setJson: async (k, v) => {
+        mem.set(k, v);
+      },
+    };
+
+    const sample: QuizSet = {
+      id: 'quiz-local-1',
+      title: 'Địa lí tự nhiên',
+      subject: 'Địa Lý',
+      createdAt: 1700000000000,
+      sourceNames: ['diali.pdf'],
+      sourceSummary: 'Tóm tắt',
+      difficulty: 'mixed',
+      timeLimitMinutes: 30,
+      mode: 'instant',
+      language: 'vi',
+      tokenUsage: { promptTokens: 500, completionTokens: 700, totalTokens: 1200 },
+      questions: [
+        {
+          id: 'q1',
+          question: 'Việt Nam tiếp giáp bao nhiêu nước trên biển?',
+          options: ['6', '7', '8', '9'],
+          correctIndex: 2,
+          difficulty: 'easy',
+          explanation: 'Trên biển nước ta giáp 8 nước.',
+          reference: 'Giáp 8 nước',
+        },
+      ],
+    };
+
+    const postRes = await handleQuizzesRequest(
+      'POST',
+      '/api/quizzes',
+      JSON.stringify({ quiz: sample }),
+      store,
+    );
+    expect(postRes.status).toBe(200);
+    const { shareId } = postRes.data as { ok: boolean; shareId: string };
+    expect(shareId).toMatch(/^[a-zA-Z0-9_-]{4,32}$/);
+
+    const getRes = await handleQuizzesRequest(
+      'GET',
+      `/api/quizzes?id=${shareId}`,
+      null,
+      store,
+    );
+    expect(getRes.status).toBe(200);
+    const loaded = (getRes.data as { ok: boolean; quiz: QuizSet }).quiz;
+    expect(loaded.title).toBe('Địa lí tự nhiên');
+    expect(loaded.tokenUsage.totalTokens).toBe(0);
+
+    expect(
+      extractShareIdFromLocation({ pathname: `/de/${shareId}`, search: '' }),
+    ).toBe(shareId);
+    expect(
+      extractShareIdFromLocation({ pathname: '/', search: `?de=${shareId}` }),
+    ).toBe(shareId);
   });
 });

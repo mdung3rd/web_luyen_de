@@ -74,6 +74,7 @@ export interface QuizQuestion {
 
 export interface QuizSet {
   id: string;
+  shareId?: string;
   title: string;
   subject: string;
   createdAt: number;

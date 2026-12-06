@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   Award,
   BookOpen,
+  Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -12,10 +13,12 @@ import {
   Download,
   Flag,
   LayoutList,
+  Loader2,
   Pause,
   Play,
   RotateCcw,
   Send,
+  Share2,
   SquareStack,
   XCircle,
 } from 'lucide-react';
@@ -28,6 +31,7 @@ interface QuizRunnerViewProps {
   onStartMistakesQuiz: (wrongQuestions: QuizQuestion[], sourceQuiz: QuizSet) => void;
   onBackToHome: () => void;
   onExportQuiz: (quiz: QuizSet) => void;
+  onShareQuiz: (quiz: QuizSet) => Promise<string>;
 }
 
 type Layout = 'list' | 'focus';
@@ -45,8 +49,22 @@ export default function QuizRunnerView({
   onStartMistakesQuiz,
   onBackToHome,
   onExportQuiz,
+  onShareQuiz,
 }: QuizRunnerViewProps) {
   const questions = quiz.questions ?? [];
+  const [shareState, setShareState] = useState<'idle' | 'sharing' | 'copied' | 'error'>('idle');
+
+  const handleShareClick = async () => {
+    setShareState('sharing');
+    try {
+      await onShareQuiz(quiz);
+      setShareState('copied');
+      window.setTimeout(() => setShareState('idle'), 2800);
+    } catch {
+      setShareState('error');
+      window.setTimeout(() => setShareState('idle'), 2800);
+    }
+  };
   const [mode, setMode] = useState<QuizMode>(quiz.mode || 'instant');
   const [layout, setLayout] = useState<Layout>('list');
   const [filter, setFilter] = useState<Filter>('all');
@@ -424,6 +442,26 @@ export default function QuizRunnerView({
             </>
           )}
 
+          <button
+            type="button"
+            onClick={() => void handleShareClick()}
+            disabled={shareState === 'sharing'}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-bg)] px-3 py-1.5 text-xs font-medium text-[var(--accent-primary)] hover:border-[var(--accent-primary)] disabled:opacity-60"
+          >
+            {shareState === 'sharing' ? (
+              <Loader2 size={14} className="animate-spin" />
+            ) : shareState === 'copied' ? (
+              <Check size={14} className="text-[var(--status-success)]" />
+            ) : (
+              <Share2 size={14} />
+            )}
+            {shareState === 'copied'
+              ? 'Đã chép link!'
+              : shareState === 'error'
+                ? 'Thử chia sẻ lại'
+                : 'Chia sẻ link'}
+          </button>
+
           <div
             className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 font-mono text-sm font-semibold ${
               isTimeWarning
@@ -505,6 +543,15 @@ export default function QuizRunnerView({
               className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-bg)] px-4 py-2 text-sm font-semibold text-[var(--ink-primary)] hover:border-[var(--accent-primary)]"
             >
               <RotateCcw size={15} /> Làm lại từ đầu
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleShareClick()}
+              disabled={shareState === 'sharing'}
+              className="inline-flex items-center gap-2 rounded-xl border border-[var(--accent-primary)] bg-[var(--accent-tint)] px-4 py-2 text-sm font-semibold text-[var(--accent-primary)] hover:opacity-90"
+            >
+              {shareState === 'copied' ? <Check size={15} /> : <Share2 size={15} />}
+              {shareState === 'copied' ? 'Đã sao chép link!' : 'Chia sẻ link làm bài'}
             </button>
             <button
               type="button"

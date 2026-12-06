@@ -11,6 +11,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@netlify/blobs": "^11.1.12",
     "jszip": "^3.10.1",
     "katex": "^0.16.21",
     "lucide-react": "^0.475.0",
