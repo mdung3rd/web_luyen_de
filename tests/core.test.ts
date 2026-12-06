@@ -23,6 +23,7 @@ import {
   exportQuizzesJson,
   parseImportedQuizzesJson,
 } from '../src/lib/storage';
+import { parseAiEndpointResponse } from '../src/lib/quizGenerator';
 import type { QuizSet } from '../src/types/ai';
 
 afterEach(() => {
@@ -167,6 +168,15 @@ describe('prompts', () => {
     expect(parsed.questions[0].difficulty).toBe('easy');
     expect(parsed.questions[1].difficulty).toBe('medium');
     expect(parsed.questions[1].correctIndex).toBe(1);
+  });
+
+  it('salvages complete question objects when JSON array is truncated mid-item', () => {
+    const truncated =
+      '{"insufficient":false,"items":[{"q":"Câu 1?","o":["A","B","C","D"],"a":2,"d":1,"e":"Giải thích 1","r":"trích 1"},{"q":"Câu 2 đang bị cắt dở';
+    const parsed = parseQuizBatchResponse(truncated, 'salv');
+    expect(parsed.questions).toHaveLength(1);
+    expect(parsed.questions[0].question).toBe('Câu 1?');
+    expect(parsed.questions[0].correctIndex).toBe(2);
   });
 });
 
@@ -359,5 +369,81 @@ describe('storage export/import', () => {
     const imported = parseImportedQuizzesJson(json);
     expect(imported).toHaveLength(1);
     expect(imported[0].title).toBe('Đề mẫu');
+  });
+});
+
+describe('NDJSON streaming response parser', () => {
+  it('parses ping heartbeats and extracts final ok result including message field', async () => {
+    const ndjson = [
+      JSON.stringify({ type: 'ping' }),
+      JSON.stringify({ type: 'ping' }),
+      JSON.stringify({
+        type: 'result',
+        status: 200,
+        data: {
+          ok: true,
+          message: 'Kết nối thành công tới openai-compatible (claude-haiku-5-5)',
+          usage: { promptTokens: 1, completionTokens: 9, totalTokens: 10 },
+          model: 'claude-haiku-5-5',
+          provider: 'openai-compatible',
+        },
+      }),
+    ].join('\n');
+
+    const res = new Response(ndjson, {
+      status: 200,
+      headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8' },
+    });
+
+    const parsed = await parseAiEndpointResponse<{ ok: boolean; message: string }>(res);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.message).toContain('claude-haiku-5-5');
+  });
+
+  it('extracts errorMessage from non-OK JSON gateway errors cleanly', async () => {
+    const res = new Response(
+      JSON.stringify({ errorMessage: 'Upstream timeout error' }),
+      { status: 504, headers: { 'Content-Type': 'application/json' } },
+    );
+
+    await expect(parseAiEndpointResponse(res)).rejects.toThrow('Upstream timeout error');
+  });
+
+  it('assembles SSE chunks and usage when OpenAI-compatible stream is enabled', async () => {
+    const sse = [
+      'data: {"model":"claude-haiku-5-5","choices":[{"delta":{"content":"{\\"ok\\":"}}]}',
+      '',
+      'data: {"choices":[{"delta":{"content":"true}"}}]}',
+      '',
+      'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":7,"total_tokens":10}}',
+      '',
+      'data: [DONE]',
+    ].join('\n');
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(sse, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await callProviderChat(
+      {
+        provider: 'openai-compatible',
+        apiKey: 'test-key',
+        baseUrl: 'https://api.xpiki.com/v1',
+        model: 'claude-haiku-5-5',
+      },
+      {
+        userText: 'hi',
+        maxTokens: 32,
+        temperature: 0,
+        stream: true,
+      },
+    );
+
+    expect(res.text).toBe('{"ok":true}');
+    expect(res.usage.totalTokens).toBe(10);
   });
 });

@@ -358,12 +358,12 @@ export default function QuizRunnerView({
               <RichContent text={question.explanation} />
             </div>
             {question.reference && (
-              <p className="mt-2.5 border-t border-[var(--border-subtle)] pt-2 text-xs text-[var(--ink-muted)]">
+              <div className="mt-2.5 border-t border-[var(--border-subtle)] pt-2 text-xs text-[var(--ink-muted)]">
                 <span className="font-semibold text-[var(--ink-secondary)]">
                   Căn cứ tài liệu:
                 </span>{' '}
-                “{question.reference}”
-              </p>
+                “<RichContent text={question.reference} className="inline [&>div]:inline" />”
+              </div>
             )}
           </div>
         )}
@@ -496,7 +496,7 @@ export default function QuizRunnerView({
                 onClick={() => onStartMistakesQuiz(wrongQuestions, quiz)}
                 className="inline-flex items-center gap-2 rounded-xl bg-[var(--accent-warm)] px-4 py-2 text-sm font-semibold text-white hover:opacity-90"
               >
-                <RotateCcw size={15} /> Làm lại {wrongQuestions.length} câu sai (0 token)
+                <RotateCcw size={15} /> Làm lại {wrongQuestions.length} câu sai
               </button>
             )}
             <button
@@ -511,7 +511,7 @@ export default function QuizRunnerView({
               onClick={() => onExportQuiz(quiz)}
               className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-bg)] px-4 py-2 text-sm font-semibold text-[var(--ink-primary)] hover:border-[var(--accent-primary)]"
             >
-              <Download size={15} /> Xuất JSON
+              <Download size={15} /> Tải bộ đề
             </button>
             <button
               type="button"

@@ -1,5 +1,4 @@
 import type {
-  AiErrorResponse,
   AiGenerateResponse,
   AiOcrResponse,
   AiRequestBody,
@@ -23,23 +22,123 @@ import {
   splitIntoSemanticChunks,
 } from './textOptimizer';
 
+const SERVER_BUSY_MESSAGE =
+  'Hệ thống đang bận hoặc kết nối bị gián đoạn. Vui lòng thử lại sau vài giây.';
+
+function extractErrorField(value: unknown): string | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const record = value as Record<string, unknown>;
+  if (record.ok === true) return undefined;
+  for (const key of ['error', 'errorMessage', 'message']) {
+    if (typeof record[key] === 'string' && record[key].trim()) {
+      return record[key].trim();
+    }
+  }
+  return undefined;
+}
+
+export async function parseAiEndpointResponse<T>(res: Response): Promise<T> {
+  const contentType = res.headers.get('content-type')?.toLowerCase() ?? '';
+  let resultEnvelope: { status?: number; data?: unknown } | undefined;
+  let directPayload: unknown;
+
+  if (contentType.includes('application/x-ndjson')) {
+    const lines: string[] = [];
+    if (res.body?.getReader) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          buffer += decoder.decode(value, { stream: !done });
+          const parts = buffer.split(/\r?\n/);
+          buffer = parts.pop() ?? '';
+          lines.push(...parts);
+          if (done) break;
+        }
+        if (buffer.trim()) lines.push(buffer);
+      } finally {
+        reader.releaseLock();
+      }
+    } else {
+      lines.push(...(await res.text()).split(/\r?\n/));
+    }
+
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        const parsed = JSON.parse(line) as { type?: string; status?: number; data?: unknown };
+        if (parsed?.type === 'result') {
+          resultEnvelope = parsed;
+        }
+      } catch {
+        // Ignore partial or non-JSON keepalive lines
+      }
+    }
+  } else {
+    const raw = await res.text();
+    try {
+      directPayload = JSON.parse(raw);
+    } catch {
+      throw new Error(SERVER_BUSY_MESSAGE);
+    }
+  }
+
+  const payload = resultEnvelope ? resultEnvelope.data : directPayload;
+  if (!payload || typeof payload !== 'object') {
+    throw new Error(SERVER_BUSY_MESSAGE);
+  }
+
+  const record = payload as Record<string, unknown> & { ok?: boolean };
+  const envelopeStatus = resultEnvelope?.status;
+  if (
+    !res.ok ||
+    (envelopeStatus !== undefined && (envelopeStatus < 200 || envelopeStatus >= 300)) ||
+    record.ok !== true
+  ) {
+    throw new Error(extractErrorField(record) || SERVER_BUSY_MESSAGE);
+  }
+
+  return record as unknown as T;
+}
+
 export async function callAiEndpoint<T>(
   body: AiRequestBody,
   signal?: AbortSignal,
+  retries = 1,
 ): Promise<T> {
-  const res = await fetch('/api/ai', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal,
-  });
+  let lastError: unknown;
+  const maxAttempts = body.action === 'test' ? 1 : Math.max(1, retries + 1);
 
-  const data = (await res.json()) as T & Partial<AiErrorResponse> & { ok?: boolean };
-  if (!res.ok || !data.ok) {
-    throw new Error(data.error || 'Lỗi kết nối máy chủ AI.');
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    if (signal?.aborted) {
+      throw new DOMException('Đã hủy quá trình xử lý.', 'AbortError');
+    }
+    try {
+      const res = await fetch('/api/ai', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal,
+      });
+
+      return await parseAiEndpointResponse<T>(res);
+    } catch (error) {
+      lastError = error;
+      if (
+        signal?.aborted ||
+        (error instanceof DOMException && error.name === 'AbortError') ||
+        attempt === maxAttempts - 1
+      ) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 900));
+    }
   }
 
-  return data as T;
+  throw lastError instanceof Error ? lastError : new Error(SERVER_BUSY_MESSAGE);
 }
 
 export async function testProviderConnection(
@@ -87,6 +186,28 @@ function addUsage(a: TokenUsage, b?: TokenUsage): TokenUsage {
   };
 }
 
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+      while (true) {
+        const index = nextIndex;
+        nextIndex += 1;
+        if (index >= items.length) return;
+        results[index] = await worker(items[index], index);
+      }
+    }),
+  );
+
+  return results;
+}
+
 export async function generateQuizFromSources(
   options: GenerateQuizOptions,
 ): Promise<QuizSet> {
@@ -101,58 +222,66 @@ export async function generateQuizFromSources(
   let usage: TokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
 
   const images = options.documents.flatMap((doc) => doc.pendingImages);
-  for (let index = 0; index < images.length; index += 1) {
-    if (options.signal?.aborted) {
-      throw new DOMException('Đã hủy quá trình tạo đề.', 'AbortError');
-    }
-
-    const image = images[index];
+  if (images.length > 0) {
+    let completedImages = 0;
     options.onProgress?.({
-      stage: `Đang đọc hình ảnh (${index + 1}/${images.length}): ${image.label}`,
-      current: index,
+      stage: `Đang đọc nội dung từ ${images.length} ảnh tài liệu…`,
+      current: 0,
       total: images.length,
       tokensUsed: usage.totalTokens,
     });
 
-    const cachedText = await getCachedOcr(image.sha256);
-    let ocrText: string;
+    const imageTexts = await mapWithConcurrency(images, 2, async (image) => {
+      if (options.signal?.aborted) {
+        throw new DOMException('Đã hủy quá trình tạo đề.', 'AbortError');
+      }
 
-    if (cachedText !== null) {
-      ocrText = cachedText;
-    } else if (options.useLocalOcr) {
-      ocrText = await runLocalOcr(image.dataUrl);
-      await setCachedOcr(image.sha256, ocrText);
-    } else {
-      const result = await callAiEndpoint<AiOcrResponse>(
-        {
-          action: 'ocr',
-          providerConfig: options.providerConfig,
-          payload: { imageDataUrl: image.dataUrl, fileName: image.label },
-        },
-        options.signal,
-      );
-      ocrText = result.text;
-      usage = addUsage(usage, result.usage);
-      addSessionTokenUsage(result.usage);
-      await setCachedOcr(image.sha256, ocrText);
-    }
+      const cachedText = await getCachedOcr(image.sha256);
+      let ocrText: string;
 
-    if (ocrText.trim()) {
-      combinedText += `\n\n[Nội dung ảnh: ${image.label}]\n${ocrText}`;
-    }
+      if (cachedText !== null) {
+        ocrText = cachedText;
+      } else if (options.useLocalOcr) {
+        ocrText = await runLocalOcr(image.dataUrl);
+        await setCachedOcr(image.sha256, ocrText);
+      } else {
+        const result = await callAiEndpoint<AiOcrResponse>(
+          {
+            action: 'ocr',
+            providerConfig: options.providerConfig,
+            payload: { imageDataUrl: image.dataUrl, fileName: image.label },
+          },
+          options.signal,
+        );
+        ocrText = result.text;
+        usage = addUsage(usage, result.usage);
+        addSessionTokenUsage(result.usage);
+        await setCachedOcr(image.sha256, ocrText);
+      }
 
-    options.onProgress?.({
-      stage: `Đã trích xuất xong ${index + 1}/${images.length} ảnh`,
-      current: index + 1,
-      total: images.length,
-      tokensUsed: usage.totalTokens,
+      completedImages += 1;
+      options.onProgress?.({
+        stage: `Đã đọc xong ${completedImages}/${images.length} ảnh tài liệu…`,
+        current: completedImages,
+        total: images.length,
+        tokensUsed: usage.totalTokens,
+      });
+
+      return ocrText.trim() ? `[Nội dung ảnh: ${image.label}]\n${ocrText.trim()}` : '';
     });
+
+    const validImageText = imageTexts.filter(Boolean).join('\n\n');
+    if (validImageText) {
+      combinedText = combinedText
+        ? `${combinedText}\n\n${validImageText}`
+        : validImageText;
+    }
   }
 
   combinedText = normalizeExtractedText(combinedText);
   const chunks = splitIntoSemanticChunks(combinedText, 5400);
   if (!chunks.length) {
-    throw new Error('Không có nội dung văn bản hợp lệ để tạo câu hỏi.');
+    throw new Error('Không đọc được nội dung chữ nào từ tài liệu để tạo câu hỏi.');
   }
 
   const batches = planQuizBatches(
@@ -176,7 +305,7 @@ export async function generateQuizFromSources(
     stemsByChunk.set(batch.chunkIndex, avoidStems);
 
     options.onProgress?.({
-      stage: `Đang tạo câu hỏi đợt ${index + 1}/${batches.length} (${questions.length}/${options.questionCount} câu)…`,
+      stage: `Đang soạn câu hỏi (${questions.length}/${options.questionCount} câu)…`,
       current: index,
       total: batches.length,
       tokensUsed: usage.totalTokens,
@@ -218,7 +347,7 @@ export async function generateQuizFromSources(
     }
 
     options.onProgress?.({
-      stage: `Đã tạo ${Math.min(questions.length, options.questionCount)}/${options.questionCount} câu…`,
+      stage: `Đã soạn ${Math.min(questions.length, options.questionCount)}/${options.questionCount} câu…`,
       current: index + 1,
       total: batches.length,
       tokensUsed: usage.totalTokens,

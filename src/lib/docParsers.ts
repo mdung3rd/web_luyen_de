@@ -101,8 +101,8 @@ function loadImage(blob: Blob): Promise<HTMLImageElement> {
 
 export async function compressImageBlobToDataUrl(
   blob: Blob,
-  maxSide = 1400,
-  quality = 0.8,
+  maxSide = 960,
+  quality = 0.72,
 ): Promise<string> {
   let source: CanvasImageSource;
   let width: number;
@@ -482,7 +482,7 @@ export async function parseUploadedFile(
     const warnings: string[] = [];
     if (scannedPages > 0) {
       warnings.push(
-        `${scannedPages} trang PDF dạng ảnh/scan sẽ được đọc bằng Vision AI (hoặc OCR cục bộ nếu bạn bật).`,
+        `${scannedPages} trang PDF dạng ảnh sẽ được hệ thống tự động đọc khi tạo đề.`,
       );
     }
     if (averageChars < 35 && document.numPages > 0 && scannedPages === 0) {

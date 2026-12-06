@@ -4,7 +4,6 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
-  Cpu,
   Eye,
   EyeOff,
   FileSpreadsheet,
@@ -33,13 +32,11 @@ import {
   SUPPORTED_ACCEPT_ATTR,
 } from '../lib/docParsers';
 import type { ParsedDocument } from '../lib/docParsers';
-import { estimateTokenCount } from '../lib/textOptimizer';
 import { generateQuizFromSources } from '../lib/quizGenerator';
 
 interface UploadSetupViewProps {
   providerConfig: ClientProviderConfig;
   onQuizCreated: (quiz: QuizSet) => void;
-  onOpenSettings: () => void;
 }
 
 const SUBJECTS = [
@@ -90,7 +87,6 @@ const MODES: { value: QuizMode; label: string; hint: string }[] = [
 export default function UploadSetupView({
   providerConfig,
   onQuizCreated,
-  onOpenSettings,
 }: UploadSetupViewProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -104,7 +100,6 @@ export default function UploadSetupView({
   const [timeLimitMinutes, setTimeLimitMinutes] = useState<TimeLimitMinutes>(30);
   const [mode, setMode] = useState<QuizMode>('instant');
   const [language, setLanguage] = useState<QuestionLanguage>('auto');
-  const [useLocalOcr, setUseLocalOcr] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
   const [dragging, setDragging] = useState(false);
 
@@ -126,7 +121,6 @@ export default function UploadSetupView({
     .join('\n\n');
 
   const totalChars = combinedText.length;
-  const totalEstimatedTokens = estimateTokenCount(combinedText);
   const totalPendingImages = documents.reduce(
     (sum, doc) => sum + doc.pendingImages.length,
     0,
@@ -197,7 +191,7 @@ export default function UploadSetupView({
         timeLimitMinutes,
         mode,
         language,
-        useLocalOcr,
+        useLocalOcr: false,
         providerConfig,
         signal: controller.signal,
         onProgress: (info) => setProgressInfo(info),
@@ -232,14 +226,14 @@ export default function UploadSetupView({
       <header className="mb-7 flex flex-wrap items-end justify-between gap-4 border-b border-[var(--border-subtle)] pb-5">
         <div>
           <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-card)] px-3 py-1 text-xs font-medium text-[var(--accent-primary)]">
-            <ShieldCheck size={14} /> Bám sát 100% tài liệu · Tối ưu token
+            <ShieldCheck size={14} /> Bám sát 100% tài liệu học tập
           </span>
           <h1 className="font-display mt-2.5 text-3xl font-semibold tracking-tight text-[var(--ink-primary)] sm:text-4xl">
             Biến tài liệu thành đề luyện thi tức thì
           </h1>
           <p className="mt-1.5 max-w-2xl text-sm text-[var(--ink-muted)]">
-            Hỗ trợ Word (.docx/.doc), PDF, Ảnh chụp, PowerPoint, Excel, HTML, RTF và Văn bản thuần.
-            Mọi văn bản được trích xuất &amp; nén ngay trên trình duyệt để tiết kiệm tối đa token AI.
+            Hỗ trợ Word, PDF, Ảnh chụp trang sách hoặc vở viết tay, PowerPoint, Excel và Văn bản thuần.
+            Câu hỏi và giải thích bám sát đúng nội dung bạn tải lên.
           </p>
         </div>
       </header>
@@ -310,10 +304,11 @@ export default function UploadSetupView({
                         {doc.name}
                       </p>
                       <p className="mt-0.5 text-xs text-[var(--ink-muted)]">
-                        {doc.charCount.toLocaleString('vi-VN')} ký tự · ~
-                        {doc.estimatedTokens.toLocaleString('vi-VN')} token
+                        {doc.charCount > 0
+                          ? `${doc.charCount.toLocaleString('vi-VN')} ký tự`
+                          : 'Tài liệu hình ảnh'}
                         {doc.pendingImages.length > 0 &&
-                          ` · ${doc.pendingImages.length} trang ảnh chờ OCR`}
+                          ` · ${doc.pendingImages.length} trang ảnh`}
                       </p>
                       {doc.warnings.map((warn, i) => (
                         <p
@@ -336,27 +331,6 @@ export default function UploadSetupView({
                 ))}
               </ul>
             )}
-
-            <div className="mt-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-bg)] p-3">
-              <label className="flex cursor-pointer items-start gap-2.5 text-sm">
-                <input
-                  type="checkbox"
-                  checked={useLocalOcr}
-                  onChange={(event) => setUseLocalOcr(event.target.checked)}
-                  className="mt-0.5 accent-[var(--accent-primary)]"
-                />
-                <span className="flex-1">
-                  <span className="flex items-center gap-1.5 font-medium text-[var(--ink-primary)]">
-                    <Cpu size={15} className="text-[var(--accent-primary)]" />
-                    OCR cục bộ trên trình duyệt (0 token AI)
-                  </span>
-                  <span className="mt-0.5 block text-xs text-[var(--ink-muted)]">
-                    Mặc định tắt để Vision AI đọc chính xác công thức Toán/Lý/Hóa và lưu cache
-                    (chỉ đọc 1 lần). Bật nếu ảnh chụp chữ in rõ và muốn tiết kiệm 0 token đọc ảnh.
-                  </span>
-                </span>
-              </label>
-            </div>
 
             <div className="mt-4">
               <div className="mb-1.5 flex items-center justify-between gap-2">
@@ -395,21 +369,20 @@ export default function UploadSetupView({
                       {doc.name}
                     </p>
                     <pre className="max-h-44 overflow-auto whitespace-pre-wrap rounded-lg bg-[var(--surface-card)] p-2.5 font-mono text-xs text-[var(--ink-primary)]">
-                      {doc.extractedText || '(Tệp ảnh / trang scan — sẽ được OCR khi tạo đề)'}
+                      {doc.extractedText || '(Tệp ảnh — sẽ được đọc tự động khi tạo đề)'}
                     </pre>
                   </div>
                 ))}
               </div>
             )}
 
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3 font-mono text-xs text-[var(--ink-muted)]">
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3 text-xs text-[var(--ink-muted)]">
               <span>
-                Văn bản: {totalChars.toLocaleString('vi-VN')} ký tự (~
-                {totalEstimatedTokens.toLocaleString('vi-VN')} token)
+                Văn bản đã nhận: {totalChars.toLocaleString('vi-VN')} ký tự
               </span>
               {totalPendingImages > 0 && (
-                <span className="text-[var(--accent-warm)]">
-                  + {totalPendingImages} ảnh chờ nhận dạng
+                <span className="font-medium text-[var(--accent-warm)]">
+                  + {totalPendingImages} ảnh tài liệu sẵn sàng
                 </span>
               )}
             </div>
@@ -659,13 +632,6 @@ export default function UploadSetupView({
               <AlertTriangle size={18} className="mt-0.5 shrink-0" />
               <div className="flex-1">
                 <p className="m-0 font-medium">{error}</p>
-                <button
-                  type="button"
-                  onClick={onOpenSettings}
-                  className="mt-1.5 text-xs font-semibold underline"
-                >
-                  Kiểm tra Cài đặt API AI
-                </button>
               </div>
               <button
                 type="button"
@@ -688,9 +654,7 @@ export default function UploadSetupView({
               </div>
               <div className="mt-2.5 flex items-center justify-between gap-3 text-xs text-[var(--ink-muted)]">
                 <span>{progressInfo.stage}</span>
-                <span className="font-mono">
-                  {progressInfo.tokensUsed.toLocaleString('vi-VN')} token
-                </span>
+                <span className="font-mono font-medium">{progressPct}%</span>
               </div>
               <button
                 type="button"
@@ -713,7 +677,7 @@ export default function UploadSetupView({
             ) : (
               <Sparkles size={18} />
             )}
-            {busy ? 'AI đang soạn câu hỏi từ tài liệu…' : 'Tạo đề luyện tập ngay'}
+            {busy ? 'Hệ thống đang soạn câu hỏi…' : 'Tạo đề luyện tập ngay'}
           </button>
         </section>
       </div>

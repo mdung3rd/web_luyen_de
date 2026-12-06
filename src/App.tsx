@@ -4,7 +4,6 @@ import {
   GraduationCap,
   Moon,
   PlusCircle,
-  Settings,
   Sun,
 } from 'lucide-react';
 import type {
@@ -63,6 +62,18 @@ export default function App() {
         setAttempts(savedAttempts);
       },
     );
+  }, []);
+
+  useEffect(() => {
+    const onShortcut = (event: KeyboardEvent) => {
+      if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 's') {
+        event.preventDefault();
+        setSessionUsage(loadSessionTokenUsage());
+        setSettingsOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onShortcut);
+    return () => window.removeEventListener('keydown', onShortcut);
   }, []);
 
   const refreshUsage = () => {
@@ -195,21 +206,6 @@ export default function App() {
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => {
-                refreshUsage();
-                setSettingsOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-card)] px-3 py-1.5 text-xs font-medium text-[var(--ink-primary)] hover:border-[var(--accent-primary)]"
-            >
-              <Settings size={14} className="text-[var(--accent-primary)]" />
-              <span>AI</span>
-              <span className="hidden font-mono text-[var(--ink-muted)] sm:inline">
-                · {sessionUsage.totalTokens.toLocaleString('vi-VN')} tok
-              </span>
-            </button>
-
-            <button
-              type="button"
               onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
               aria-label={theme === 'light' ? 'Bật chế độ tối' : 'Bật chế độ sáng'}
               className="flex size-9 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-card)] text-[var(--ink-primary)] hover:border-[var(--accent-primary)]"
@@ -220,39 +216,56 @@ export default function App() {
         </div>
       </nav>
 
-      {tab === 'create' && (
-        <UploadSetupView
-          providerConfig={providerConfig}
-          onQuizCreated={(quiz) => void handleQuizCreated(quiz)}
-          onOpenSettings={() => setSettingsOpen(true)}
-        />
-      )}
+      <div className="min-h-[calc(100vh-116px)]">
+        {tab === 'create' && (
+          <UploadSetupView
+            providerConfig={providerConfig}
+            onQuizCreated={(quiz) => void handleQuizCreated(quiz)}
+          />
+        )}
 
-      {tab === 'library' && (
-        <LibraryView
-          quizzes={quizzes}
-          attempts={attempts}
-          onOpenQuiz={(quiz) => {
-            setActiveQuiz(quiz);
-            setTab('runner');
-          }}
-          onStartMistakesQuiz={handleStartMistakesQuiz}
-          onDeleteQuiz={(id) => void handleDeleteQuiz(id)}
-          onDeleteAttempt={(id) => void handleDeleteAttempt(id)}
-          onImportQuizzes={(imported) => void handleImportQuizzes(imported)}
-          onGoCreate={() => setTab('create')}
-        />
-      )}
+        {tab === 'library' && (
+          <LibraryView
+            quizzes={quizzes}
+            attempts={attempts}
+            onOpenQuiz={(quiz) => {
+              setActiveQuiz(quiz);
+              setTab('runner');
+            }}
+            onStartMistakesQuiz={handleStartMistakesQuiz}
+            onDeleteQuiz={(id) => void handleDeleteQuiz(id)}
+            onDeleteAttempt={(id) => void handleDeleteAttempt(id)}
+            onImportQuizzes={(imported) => void handleImportQuizzes(imported)}
+            onGoCreate={() => setTab('create')}
+          />
+        )}
 
-      {tab === 'runner' && activeQuiz && (
-        <QuizRunnerView
-          quiz={activeQuiz}
-          onSaveAttempt={(attempt) => void handleSaveAttempt(attempt)}
-          onStartMistakesQuiz={handleStartMistakesQuiz}
-          onBackToHome={() => setTab('library')}
-          onExportQuiz={handleExportQuiz}
-        />
-      )}
+        {tab === 'runner' && activeQuiz && (
+          <QuizRunnerView
+            quiz={activeQuiz}
+            onSaveAttempt={(attempt) => void handleSaveAttempt(attempt)}
+            onStartMistakesQuiz={handleStartMistakesQuiz}
+            onBackToHome={() => setTab('library')}
+            onExportQuiz={handleExportQuiz}
+          />
+        )}
+      </div>
+
+      <footer className="border-t border-[var(--border-subtle)] py-4 text-center text-xs text-[var(--ink-muted)]">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 px-4 sm:px-6">
+          <span>Luyện Đề AI · Ôn tập bám sát tài liệu học tập</span>
+          <button
+            type="button"
+            onClick={() => {
+              refreshUsage();
+              setSettingsOpen(true);
+            }}
+            className="text-[11px] text-[var(--ink-muted)] opacity-55 transition hover:opacity-100"
+          >
+            Tùy chọn giáo viên
+          </button>
+        </div>
+      </footer>
 
       <SettingsModal
         open={settingsOpen}

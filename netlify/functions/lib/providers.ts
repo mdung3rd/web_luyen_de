@@ -102,6 +102,7 @@ export interface UnifiedChatRequest {
   maxTokens: number;
   temperature: number;
   jsonMode?: boolean;
+  stream?: boolean;
 }
 
 export interface UnifiedChatResponse {
@@ -187,10 +188,72 @@ function normalizeUsage(
   };
 }
 
+async function readSseOpenAiResponse(
+  response: Response,
+  fallbackModel: string,
+): Promise<UnifiedChatResponse> {
+  let text = '';
+  let model = fallbackModel;
+  let usageObj: JsonObject = {};
+
+  const processLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data:')) return;
+    const dataStr = trimmed.slice(5).trim();
+    if (!dataStr || dataStr === '[DONE]') return;
+    try {
+      const chunk = JSON.parse(dataStr) as JsonObject;
+      if (typeof chunk.model === 'string') model = chunk.model;
+      if (chunk.usage && typeof chunk.usage === 'object') {
+        usageObj = asObject(chunk.usage);
+      }
+      const choices = Array.isArray(chunk.choices) ? chunk.choices : [];
+      const first = asObject(choices[0]);
+      const delta = asObject(first.delta);
+      const deltaText = extractOpenAiText(delta.content);
+      if (deltaText) text += deltaText;
+    } catch {
+      // Ignore malformed/partial SSE chunks
+    }
+  };
+
+  if (response.body?.getReader) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        buffer += decoder.decode(value, { stream: !done });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() ?? '';
+        for (const line of lines) processLine(line);
+        if (done) break;
+      }
+      if (buffer.trim()) processLine(buffer);
+    } finally {
+      reader.releaseLock();
+    }
+  } else {
+    const full = await response.text();
+    for (const line of full.split(/\r?\n/)) processLine(line);
+  }
+
+  return {
+    text,
+    usage: normalizeUsage(
+      usageObj.prompt_tokens,
+      usageObj.completion_tokens,
+      usageObj.total_tokens,
+    ),
+    model,
+  };
+}
+
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
-  timeoutMs = 24000,
+  timeoutMs = 48000,
 ): Promise<Response> {
   const transientStatuses = new Set([429, 502, 503, 504]);
   let lastError: unknown;
@@ -199,20 +262,20 @@ async function fetchWithTimeout(
     try {
       const response = await fetch(url, {
         ...init,
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(attempt === 0 ? timeoutMs : 22000),
       });
       if (!transientStatuses.has(response.status) || attempt === 1) {
         return response;
       }
-      await new Promise((resolve) => setTimeout(resolve, 900));
+      await new Promise((resolve) => setTimeout(resolve, 800));
     } catch (error) {
       lastError = error;
       if (attempt === 1) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 700));
+      await new Promise((resolve) => setTimeout(resolve, 600));
     }
   }
 
-  throw lastError instanceof Error ? lastError : new Error('Lỗi kết nối mạng tới AI.');
+  throw lastError instanceof Error ? lastError : new Error('Lỗi kết nối mạng tới máy chủ AI.');
 }
 
 async function callOpenAiCompatible(
@@ -251,6 +314,10 @@ async function callOpenAiCompatible(
     temperature: req.temperature,
   };
   if (req.jsonMode) body.response_format = { type: 'json_object' };
+  if (req.stream) {
+    body.stream = true;
+    body.stream_options = { include_usage: true };
+  }
 
   const endpoint = `${config.baseUrl}/chat/completions`;
   const send = (payload: JsonObject) =>
@@ -261,18 +328,30 @@ async function callOpenAiCompatible(
     });
 
   let response = await send(body);
-  let responseBody = await readResponse(response);
 
-  if (
-    !response.ok &&
-    req.jsonMode &&
-    response.status === 400 &&
-    /response_format|json_object/i.test(safeErrorMessage(responseBody, config.apiKey))
-  ) {
-    const retryBody = { ...body };
-    delete retryBody.response_format;
-    response = await send(retryBody);
-    responseBody = await readResponse(response);
+  if (response.ok) {
+    const ctype = response.headers.get('content-type')?.toLowerCase() ?? '';
+    if (ctype.includes('text/event-stream')) {
+      return readSseOpenAiResponse(response, config.model);
+    }
+  }
+
+  let responseBody = response.ok ? await readResponse(response) : await readResponse(response);
+
+  if (!response.ok && response.status === 400) {
+    const errText = safeErrorMessage(responseBody, config.apiKey);
+    const needsRetryJson = req.jsonMode && /response_format|json_object/i.test(errText);
+    const needsRetryStreamOpts = req.stream && /stream_options|include_usage/i.test(errText);
+    if (needsRetryJson || needsRetryStreamOpts) {
+      const retryBody = { ...body };
+      if (needsRetryJson) delete retryBody.response_format;
+      if (needsRetryStreamOpts) delete retryBody.stream_options;
+      response = await send(retryBody);
+      if (response.ok && (response.headers.get('content-type')?.toLowerCase() ?? '').includes('text/event-stream')) {
+        return readSseOpenAiResponse(response, config.model);
+      }
+      responseBody = await readResponse(response);
+    }
   }
 
   if (!response.ok) {

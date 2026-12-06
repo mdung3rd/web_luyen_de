@@ -95,7 +95,7 @@ export default function LibraryView({
         exportQuizzesJson([quiz]),
         `${quiz.title.replace(/[^\w\-]+/g, '_') || 'bo-de'}.json`,
       );
-      setFeedback('Đã xuất bộ đề ra tệp JSON.');
+      setFeedback('Đã tải bộ đề về máy.');
       setFeedbackError(false);
     } catch {
       setFeedback('Không thể xuất bộ đề.');
@@ -106,7 +106,7 @@ export default function LibraryView({
   const exportAll = () => {
     try {
       downloadJson(exportQuizzesJson(quizzes), 'kho-de-luyen-thi.json');
-      setFeedback(`Đã xuất ${quizzes.length} bộ đề.`);
+      setFeedback(`Đã tải ${quizzes.length} bộ đề về máy.`);
       setFeedbackError(false);
     } catch {
       setFeedback('Không thể xuất kho đề.');
@@ -123,7 +123,7 @@ export default function LibraryView({
       setFeedbackError(false);
     } catch (err) {
       setFeedback(
-        err instanceof Error ? err.message : 'Tệp JSON không hợp lệ.',
+        err instanceof Error ? err.message : 'Tệp không đúng định dạng bộ đề.',
       );
       setFeedbackError(true);
     } finally {
@@ -146,7 +146,7 @@ export default function LibraryView({
             Kho đề &amp; Lịch sử luyện tập
           </h1>
           <p className="mt-1 text-sm text-[var(--ink-muted)]">
-            Lưu trữ cục bộ trên trình duyệt theo từng môn học — ôn lại câu sai không tốn thêm token AI.
+            Lưu trữ trên trình duyệt theo từng môn học — ôn lại câu sai bất cứ lúc nào.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -162,7 +162,7 @@ export default function LibraryView({
             onClick={() => fileInputRef.current?.click()}
             className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-card)] px-3.5 py-2 text-sm font-medium text-[var(--ink-primary)] hover:border-[var(--accent-primary)]"
           >
-            <Upload size={15} /> Nhập JSON
+            <Upload size={15} /> Mở tệp đề
           </button>
           <button
             type="button"
@@ -170,7 +170,7 @@ export default function LibraryView({
             disabled={!quizzes.length}
             className="inline-flex items-center gap-2 rounded-xl bg-[var(--accent-primary)] px-3.5 py-2 text-sm font-medium text-white hover:bg-[var(--accent-primary-hover)] disabled:cursor-not-allowed disabled:opacity-45"
           >
-            <Download size={15} /> Xuất tất cả JSON
+            <Download size={15} /> Tải tất cả đề
           </button>
         </div>
       </div>
@@ -262,9 +262,6 @@ export default function LibraryView({
                         {quiz.subject || 'Tổng hợp'}
                       </span>
                     </div>
-                    <span className="shrink-0 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-bg)] px-2.5 py-0.5 font-mono text-xs text-[var(--ink-muted)]">
-                      {(quiz.tokenUsage?.totalTokens ?? 0).toLocaleString('vi-VN')} tok
-                    </span>
                   </div>
 
                   <div className="mt-4 grid grid-cols-2 gap-2.5 text-xs text-[var(--ink-secondary)]">
@@ -304,7 +301,7 @@ export default function LibraryView({
                       onClick={() => exportOne(quiz)}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-bg)] px-3 py-1.5 text-xs font-medium text-[var(--ink-primary)] hover:border-[var(--accent-primary)]"
                     >
-                      <Download size={14} /> Xuất JSON
+                      <Download size={14} /> Tải bộ đề
                     </button>
                     <button
                       type="button"
@@ -378,7 +375,7 @@ export default function LibraryView({
                     onClick={() => onStartMistakesQuiz(mistakes, parent)}
                     className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-warm)] px-3 py-1.5 text-xs font-semibold text-white hover:opacity-90"
                   >
-                    <RotateCcw size={14} /> Làm lại {mistakes.length} câu sai (0 token)
+                    <RotateCcw size={14} /> Làm lại {mistakes.length} câu sai
                   </button>
                 )}
               </article>

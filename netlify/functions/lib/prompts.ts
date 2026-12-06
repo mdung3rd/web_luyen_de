@@ -39,7 +39,7 @@ export function buildQuizUserPrompt(payload: AiGeneratePayload): string {
 }
 
 export function buildOcrPrompt(): string {
-  return 'Extract all text, tables, and math formulas verbatim from the image. Write math in LaTeX ($...$ or $$...$$). Return only the clean extracted content with no commentary; do not guess unreadable parts.';
+  return 'Extract the key study content, definitions, rules, handwritten notes, diagram labels, and formulas ($...$) from this page concisely in its original language. Omit decorative headers or page numbers. Output clean study text only (no commentary).';
 }
 
 export function computeBatchMaxTokens(count: number): number {
@@ -102,6 +102,52 @@ function parseDifficulty(value: unknown): QuizQuestion['difficulty'] {
   return 'medium';
 }
 
+function salvageCompleteItems(raw: string): unknown[] {
+  const itemsStart = raw.indexOf('"items"');
+  const searchFrom = itemsStart >= 0 ? itemsStart : 0;
+  const arrStart = raw.indexOf('[', searchFrom);
+  if (arrStart < 0) return [];
+
+  const salvaged: unknown[] = [];
+  let inString = false;
+  let escaped = false;
+  let depth = 0;
+  let objStart = -1;
+
+  for (let i = arrStart + 1; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) objStart = i;
+      depth += 1;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && objStart >= 0) {
+          try {
+            salvaged.push(JSON.parse(raw.slice(objStart, i + 1)));
+          } catch {
+            // Ignore malformed item
+          }
+          objStart = -1;
+        }
+      }
+    } else if (ch === ']' && depth === 0) {
+      break;
+    }
+  }
+  return salvaged;
+}
+
 export function parseQuizBatchResponse(
   rawText: string,
   idPrefix?: string,
@@ -125,16 +171,25 @@ export function parseQuizBatchResponse(
     }
   }
 
-  if (!parseSucceeded) {
-    throw new Error('Không thể phân tích JSON câu hỏi từ phản hồi AI.');
-  }
+  let items: unknown[] = [];
+  let insufficient = false;
 
-  const root = parsed as { items?: unknown; insufficient?: unknown } | unknown[];
-  const items = Array.isArray(root)
-    ? root
-    : root && typeof root === 'object' && Array.isArray(root.items)
-      ? root.items
-      : [];
+  if (parseSucceeded) {
+    const root = parsed as { items?: unknown; insufficient?: unknown } | unknown[];
+    items = Array.isArray(root)
+      ? root
+      : root && typeof root === 'object' && Array.isArray(root.items)
+        ? root.items
+        : [];
+    insufficient =
+      !Array.isArray(root) &&
+      Boolean(root && typeof root === 'object' && root.insufficient === true);
+  } else {
+    items = salvageCompleteItems(unfenced);
+    if (items.length === 0) {
+      throw new Error('Hệ thống gặp trục trặc tạm thời khi tổng hợp câu hỏi. Vui lòng thử lại.');
+    }
+  }
 
   const prefix = idPrefix || 'q';
   const questions: QuizQuestion[] = [];
@@ -174,12 +229,8 @@ export function parseQuizBatchResponse(
     });
   }
 
-  const insufficient =
-    !Array.isArray(root) &&
-    Boolean(root && typeof root === 'object' && root.insufficient === true);
-
   if (questions.length === 0 && !insufficient) {
-    throw new Error('AI không trả về câu hỏi hợp lệ nào (thiếu 4 đáp án hoặc sai định dạng).');
+    throw new Error('Không tổng hợp được câu hỏi phù hợp từ đoạn tài liệu này. Vui lòng thử lại.');
   }
 
   return { questions, insufficient };

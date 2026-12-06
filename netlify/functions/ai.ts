@@ -54,15 +54,16 @@ export async function handleAiRequest(
       if (!payload?.imageDataUrl) {
         return {
           status: 400,
-          data: { ok: false, error: 'Thiếu dữ liệu ảnh để nhận dạng.' },
+          data: { ok: false, error: 'Thiếu dữ liệu ảnh để đọc nội dung.' },
         };
       }
 
       const res = await callProviderChat(config, {
         userText: buildOcrPrompt(),
         imageDataUrl: payload.imageDataUrl,
-        maxTokens: 2400,
+        maxTokens: 1050,
         temperature: 0,
+        stream: true,
       });
 
       return {
@@ -97,6 +98,7 @@ export async function handleAiRequest(
         maxTokens: computeBatchMaxTokens(safeCount),
         temperature: 0.2,
         jsonMode: true,
+        stream: true,
       });
 
       const parsed = parseQuizBatchResponse(
@@ -118,18 +120,20 @@ export async function handleAiRequest(
 
     return {
       status: 400,
-      data: { ok: false, error: 'Hành động không hợp lệ.' },
+      data: { ok: false, error: 'Yêu cầu không hợp lệ.' },
     };
   } catch (err) {
     const status = err instanceof ProviderHttpError ? err.status : 500;
     const message =
-      err instanceof Error ? err.message : 'Lỗi máy chủ khi xử lý yêu cầu AI.';
+      err instanceof Error ? err.message : 'Lỗi máy chủ khi xử lý yêu cầu.';
     return {
       status: status >= 400 && status < 600 ? status : 500,
       data: { ok: false, error: message, status },
     };
   }
 }
+
+const encoder = new TextEncoder();
 
 export default async function handler(req: Request, _context: Context): Promise<Response> {
   if (req.method === 'OPTIONS') {
@@ -155,7 +159,7 @@ export default async function handler(req: Request, _context: Context): Promise<
     body = (await req.json()) as AiRequestBody;
   } catch {
     return Response.json(
-      { ok: false, error: 'Dữ liệu JSON gửi lên không hợp lệ.' } satisfies AiErrorResponse,
+      { ok: false, error: 'Dữ liệu gửi lên không hợp lệ.' } satisfies AiErrorResponse,
       { status: 400 },
     );
   }
@@ -171,6 +175,55 @@ export default async function handler(req: Request, _context: Context): Promise<
     ...(netlifyEnv ?? {}),
   };
 
-  const result = await handleAiRequest(body, mergedEnv);
-  return Response.json(result.data, { status: result.status });
+  // Return an NDJSON ReadableStream so Netlify uses the 60s Streaming execution limit
+  // (critical for multi-image Vision reading and dense batches without 10s timeouts).
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const enqueue = (value: unknown) => {
+        controller.enqueue(encoder.encode(`${JSON.stringify(value)}\n`));
+      };
+
+      enqueue({ type: 'ping' });
+      const keepalive = setInterval(() => {
+        try {
+          enqueue({ type: 'ping' });
+        } catch {
+          clearInterval(keepalive);
+        }
+      }, 2500);
+
+      void (async () => {
+        let result: { status: number; data: AiHandlerSuccess | AiErrorResponse };
+        try {
+          result = await handleAiRequest(body, mergedEnv);
+        } catch (err) {
+          result = {
+            status: 500,
+            data: {
+              ok: false,
+              error: err instanceof Error ? err.message : 'Lỗi xử lý hệ thống.',
+              status: 500,
+            },
+          };
+        } finally {
+          clearInterval(keepalive);
+        }
+
+        try {
+          enqueue({ type: 'result', status: result.status, data: result.data });
+          controller.close();
+        } catch {
+          // Client disconnected before stream finished.
+        }
+      })();
+    },
+  });
+
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/x-ndjson; charset=utf-8',
+      'Cache-Control': 'no-cache',
+    },
+  });
 }
