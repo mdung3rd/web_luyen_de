@@ -160,6 +160,17 @@ export default async function handler(req: Request, _context: Context): Promise<
     );
   }
 
-  const result = await handleAiRequest(body, process.env);
+  const netlifyEnv = (
+    globalThis as {
+      Netlify?: { env?: { toObject?: () => Record<string, string | undefined> } };
+    }
+  ).Netlify?.env?.toObject?.();
+
+  const mergedEnv: Record<string, string | undefined> = {
+    ...process.env,
+    ...(netlifyEnv ?? {}),
+  };
+
+  const result = await handleAiRequest(body, mergedEnv);
   return Response.json(result.data, { status: result.status });
 }
