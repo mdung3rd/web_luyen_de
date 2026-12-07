@@ -6,14 +6,18 @@ import type {
   AiOcrPayload,
   AiOcrResponse,
   AiRequestBody,
+  AiScopePayload,
+  AiScopeResponse,
   AiTestResponse,
 } from '../../src/types/ai';
 import {
   buildOcrPrompt,
   buildQuizSystemPrompt,
   buildQuizUserPrompt,
+  buildScopePrompt,
   computeBatchMaxTokens,
   parseQuizBatchResponse,
+  parseScopeResponse,
 } from './lib/prompts';
 import {
   callProviderChat,
@@ -21,7 +25,11 @@ import {
   resolveProviderConfig,
 } from './lib/providers';
 
-type AiHandlerSuccess = AiTestResponse | AiOcrResponse | AiGenerateResponse;
+type AiHandlerSuccess =
+  | AiTestResponse
+  | AiOcrResponse
+  | AiGenerateResponse
+  | AiScopeResponse;
 
 export async function handleAiRequest(
   body: AiRequestBody,
@@ -101,9 +109,14 @@ export async function handleAiRequest(
         stream: true,
       });
 
+      const validImageIds = normalizedPayload.availableImages?.length
+        ? new Set(normalizedPayload.availableImages.map((img) => img.id))
+        : undefined;
+
       const parsed = parseQuizBatchResponse(
         res.text,
         `b${Date.now().toString(36)}`,
+        validImageIds,
       );
 
       return {
@@ -112,6 +125,40 @@ export async function handleAiRequest(
           ok: true,
           questions: parsed.questions,
           insufficient: parsed.insufficient,
+          usage: res.usage,
+          model: res.model,
+        },
+      };
+    }
+
+    if (body.action === 'scope') {
+      const payload = body.payload as AiScopePayload | undefined;
+      if (!payload?.outline?.length || !payload?.instruction?.trim()) {
+        return {
+          status: 400,
+          data: { ok: false, error: 'Thiếu mục lục hoặc yêu cầu phạm vi.' },
+        };
+      }
+
+      const { system, user } = buildScopePrompt(payload);
+      const res = await callProviderChat(config, {
+        system,
+        userText: user,
+        maxTokens: 256,
+        temperature: 0,
+        jsonMode: true,
+      });
+
+      const includeIds = parseScopeResponse(
+        res.text,
+        payload.outline.map((item) => item.id),
+      );
+
+      return {
+        status: 200,
+        data: {
+          ok: true,
+          includeIds,
           usage: res.usage,
           model: res.model,
         },

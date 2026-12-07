@@ -1,3 +1,10 @@
+import type { ExtractedImageAsset } from '../types/ai';
+import {
+  extractImagesFromDocxZip,
+  extractImagesFromPdfPage,
+  extractImagesFromPptxZip,
+  filterRepeatedLogoAssets,
+} from './docImageExtractor';
 import {
   estimateTokenCount,
   normalizeExtractedText,
@@ -27,6 +34,7 @@ export interface ParsedDocument {
   kind: 'text' | 'word' | 'pdf' | 'spreadsheet' | 'slides' | 'image' | 'markup';
   extractedText: string;
   pendingImages: ImagePageInput[];
+  extractedAssets: ExtractedImageAsset[];
   charCount: number;
   estimatedTokens: number;
   warnings: string[];
@@ -394,6 +402,7 @@ function makeDocument(
   extractedText: string,
   warnings: string[] = [],
   pendingImages: ImagePageInput[] = [],
+  extractedAssets: ExtractedImageAsset[] = [],
 ): ParsedDocument {
   const text = normalizeExtractedText(extractedText);
   return {
@@ -403,6 +412,7 @@ function makeDocument(
     kind,
     extractedText: text,
     pendingImages,
+    extractedAssets,
     charCount: text.length,
     estimatedTokens: estimateTokenCount(text),
     warnings,
@@ -424,6 +434,11 @@ export async function parseUploadedFile(
   const report = (message: string) => onProgress?.(message);
   const buffer = await file.arrayBuffer();
 
+  const imageHelpers = {
+    compressImage: compressImageBlobToDataUrl,
+    sha256: computeSha256,
+  };
+
   if (IMAGE_EXTENSIONS.has(extension) || mime.startsWith('image/')) {
     if (extension === 'svg' || mime === 'image/svg+xml') {
       const source = decodeText(buffer);
@@ -434,17 +449,27 @@ export async function parseUploadedFile(
       const svgBlob = new Blob([source], { type: 'image/svg+xml' });
       const dataUrl = await compressImageBlobToDataUrl(svgBlob);
       const sha256 = await computeSha256(dataUrl);
-      return makeDocument(file, 'image', '', [], [
-        { id: `${file.name}-image`, label: file.name, dataUrl, sha256 },
-      ]);
+      return makeDocument(
+        file,
+        'image',
+        '',
+        [],
+        [{ id: `${file.name}-image`, label: file.name, dataUrl, sha256 }],
+        [{ id: 'IMG_1', label: file.name, captionHint: file.name, dataUrl, sha256 }],
+      );
     }
 
     report(`Đang nén ảnh ${file.name}…`);
     const dataUrl = await compressImageBlobToDataUrl(file);
     const sha256 = await computeSha256(dataUrl);
-    return makeDocument(file, 'image', '', [], [
-      { id: `${file.name}-image`, label: file.name, dataUrl, sha256 },
-    ]);
+    return makeDocument(
+      file,
+      'image',
+      '',
+      [],
+      [{ id: `${file.name}-image`, label: file.name, dataUrl, sha256 }],
+      [{ id: 'IMG_1', label: file.name, captionHint: file.name, dataUrl, sha256 }],
+    );
   }
 
   if (extension === 'pdf' || mime === 'application/pdf') {
@@ -453,6 +478,7 @@ export async function parseUploadedFile(
     const document = await pdfjsLib.getDocument({ data: buffer }).promise;
     const pageTexts: string[] = [];
     const pendingImages: ImagePageInput[] = [];
+    const rawPdfAssets: ExtractedImageAsset[] = [];
     let scannedPages = 0;
     let totalChars = 0;
 
@@ -461,7 +487,7 @@ export async function parseUploadedFile(
       const page = await document.getPage(pageNumber);
       const content = await page.getTextContent();
       const text = pdfPageText(content.items as unknown[]);
-      pageTexts.push(text);
+      pageTexts.push(text.trim() ? `[Trang ${pageNumber}]\n${text}` : '');
       const count = text.replace(/\s/g, '').length;
       totalChars += count;
 
@@ -475,6 +501,24 @@ export async function parseUploadedFile(
           dataUrl,
           sha256,
         });
+        rawPdfAssets.push({
+          id: `pdf-scan-${pageNumber}`,
+          label: `${file.name} — Trang ${pageNumber}`,
+          pageOrSlide: `Trang ${pageNumber}`,
+          captionHint: `Hình/sơ đồ tại Trang ${pageNumber} (${file.name})`,
+          dataUrl,
+          sha256,
+        });
+      } else if (rawPdfAssets.length < 36) {
+        const pageAssets = await extractImagesFromPdfPage(
+          page,
+          pageNumber,
+          pdfjsLib.OPS,
+          text,
+          file.name,
+          imageHelpers,
+        );
+        rawPdfAssets.push(...pageAssets);
       }
     }
 
@@ -489,20 +533,34 @@ export async function parseUploadedFile(
       warnings.push('PDF có rất ít văn bản trích xuất được; hãy kiểm tra lại nội dung.');
     }
 
+    const filteredAssets = filterRepeatedLogoAssets(rawPdfAssets, 2, 12);
+
     return makeDocument(
       file,
       'pdf',
       stripRepeatedPdfLines(pageTexts),
       warnings,
       pendingImages,
+      filteredAssets,
     );
   }
 
   if (extension === 'docx' || mime.includes('wordprocessingml')) {
     report(`Đang đọc Word ${file.name}…`);
-    const mammoth = (await import('mammoth')).default;
+    const [mammothMod, JSZipMod] = await Promise.all([
+      import('mammoth'),
+      import('jszip'),
+    ]);
+    const mammoth = mammothMod.default;
     const result = await mammoth.extractRawText({ arrayBuffer: buffer });
-    return makeDocument(file, 'word', result.value);
+    let docxAssets: ExtractedImageAsset[] = [];
+    try {
+      const zip = await JSZipMod.default.loadAsync(buffer);
+      docxAssets = await extractImagesFromDocxZip(zip, file.name, imageHelpers);
+    } catch {
+      // Non-fatal: keep text even if image extraction fails
+    }
+    return makeDocument(file, 'word', result.value, [], [], docxAssets);
   }
 
   if (extension === 'doc' || mime === 'application/msword') {
@@ -546,11 +604,13 @@ export async function parseUploadedFile(
       .sort((a, b) => a.number - b.number);
 
     const sections: string[] = [];
+    const slideTexts = new Map<number, string>();
     const parser = new DOMParser();
     for (const slide of slideEntries) {
       const slideXml = await zip.file(slide.name)!.async('text');
       const slideDoc = parser.parseFromString(slideXml, 'application/xml');
       const slideText = extractXmlTextNodes(slideDoc);
+      slideTexts.set(slide.number, slideText);
       sections.push(`[Slide ${slide.number}]${slideText ? `\n${slideText}` : ''}`);
 
       const notesName = `ppt/notesSlides/notesSlide${slide.number}.xml`;
@@ -562,7 +622,13 @@ export async function parseUploadedFile(
         if (notesText.trim()) sections.push(`[Ghi chú Slide ${slide.number}]\n${notesText}`);
       }
     }
-    return makeDocument(file, 'slides', sections.join('\n\n'));
+    let pptxAssets: ExtractedImageAsset[] = [];
+    try {
+      pptxAssets = await extractImagesFromPptxZip(zip, file.name, slideTexts, imageHelpers);
+    } catch {
+      // Non-fatal
+    }
+    return makeDocument(file, 'slides', sections.join('\n\n'), [], [], pptxAssets);
   }
 
   if (extension === 'html' || extension === 'htm' || mime === 'text/html') {

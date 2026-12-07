@@ -1,5 +1,6 @@
 import type {
   AiGeneratePayload,
+  AiScopePayload,
   QuestionLanguage,
   QuizQuestion,
 } from '../../../src/types/ai';
@@ -12,7 +13,7 @@ export function buildQuizSystemPrompt(language: QuestionLanguage): string {
         ? 'English'
         : 'the exact language of <doc>';
 
-  return `Generate 4-option MCQs grounded STRICTLY in <doc>. Zero outside facts or guesses. Output ONLY raw valid JSON (no markdown fences, no prose): {"insufficient":bool,"items":[{"q":str,"o":[str,str,str,str],"a":0|1|2|3,"d":1|2|3,"e":str,"r":str}]}. Rules: d: 1=easy recall, 2=medium comprehension, 3=hard application/nuance from <doc>. e: concise yet detailed 2-3 sentences in ${langRule} explaining why the answer is correct and distractors fail using <doc>. r: short 5-14 word quote/section from <doc>. If <doc> lacks enough distinct facts for count unique questions, return fewer grounded items and set insufficient=true. Keep math in $...$/$$...$$ and code in backticks.`;
+  return `Generate 4-option MCQs grounded STRICTLY in <doc>. Zero outside facts or guesses. Output ONLY raw valid JSON (no markdown fences, no prose): {"insufficient":bool,"items":[{"q":str,"o":[str,str,str,str],"a":0|1|2|3,"d":1|2|3,"e":str,"r":str,"loc":str,"img"?:str}]}. Rules: d: 1=easy recall, 2=medium comprehension, 3=hard application/nuance from <doc>. e: concise yet detailed 2-3 sentences in ${langRule} explaining why the answer is correct and distractors fail using <doc>. r: short 5-14 word quote from <doc>. loc: concise location in <doc> (e.g. "Trang 4 · Mục II.b - Vùng biển" or "Bài 1 · Phần I") so students know where to look up WITHOUT giving away the answer. img: ONLY if <images> is provided and a question directly asks about that figure/diagram/map, set "img" to its exact ID (e.g. "IMG_1") and phrase the question naturally ("Quan sát hình dưới đây..."); otherwise omit "img". If <doc> lacks enough distinct facts for count unique questions, return fewer grounded items and set insufficient=true. Keep math in $...$/$$...$$ and code in backticks.`;
 }
 
 export function buildQuizUserPrompt(payload: AiGeneratePayload): string {
@@ -26,6 +27,17 @@ export function buildQuizUserPrompt(payload: AiGeneratePayload): string {
   if (payload.subjectHint?.trim()) {
     lines.push(`subject: ${payload.subjectHint.trim()}`);
   }
+  if (payload.scopeHint?.trim()) {
+    lines.push(`strict scope instruction: ${payload.scopeHint.trim()}`);
+  }
+  if (payload.availableImages?.length) {
+    lines.push(
+      `image requirement: when relevant to <doc>, include 1-${Math.min(2, payload.availableImages.length)} question(s) referencing a figure in <images> by setting "img" to its exact ID (e.g. "IMG_1") and asking naturally ("Quan sát hình dưới đây...").`,
+      `<images>\n${payload.availableImages
+        .map((img) => `${img.id}: ${img.desc}`)
+        .join('\n')}\n</images>`,
+    );
+  }
   if (payload.avoidStems?.length) {
     lines.push(
       `avoid repeating topics: ${payload.avoidStems
@@ -36,6 +48,48 @@ export function buildQuizUserPrompt(payload: AiGeneratePayload): string {
   }
 
   return `${lines.join('\n')}\n<doc>\n${payload.chunkText}\n</doc>`;
+}
+
+export function buildScopePrompt(payload: AiScopePayload): {
+  system: string;
+  user: string;
+} {
+  const system =
+    'Select which document section IDs match the user scope instruction. Output ONLY raw valid JSON: {"includeIds":["sec-1","sec-2"]}. Include every section requested and exclude any sections the user wants skipped. Never invent IDs.';
+  const outlineText = payload.outline
+    .map((s) => `${s.id} | ${s.pageHint ? `[${s.pageHint}] ` : ''}${s.title}`)
+    .join('\n');
+  const user = `instruction: ${payload.instruction}\n<outline>\n${outlineText}\n</outline>`;
+  return { system, user };
+}
+
+export function parseScopeResponse(rawText: string, validIds: string[]): string[] {
+  const validSet = new Set(validIds);
+  const cleaned = sanitizeJsonText(
+    rawText
+      .replace(/^\s*```(?:json)?\s*/i, '')
+      .replace(/\s*```\s*$/, '')
+      .trim(),
+  );
+  const candidates = findJsonCandidates(cleaned);
+  for (const cand of candidates) {
+    try {
+      const parsed = JSON.parse(cand) as { includeIds?: unknown; include?: unknown };
+      const list = Array.isArray(parsed.includeIds)
+        ? parsed.includeIds
+        : Array.isArray(parsed.include)
+          ? parsed.include
+          : null;
+      if (list) {
+        return list
+          .map((id) => String(id).trim())
+          .filter((id) => validSet.has(id));
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return [];
 }
 
 export function buildOcrPrompt(): string {
@@ -208,6 +262,7 @@ function sanitizeJsonText(raw: string): string {
 export function parseQuizBatchResponse(
   rawText: string,
   idPrefix?: string,
+  validImageIds?: Set<string>,
 ): { questions: QuizQuestion[]; insufficient: boolean } {
   const unfenced = sanitizeJsonText(
     rawText
@@ -274,6 +329,13 @@ export function parseQuizBatchResponse(
     ];
     const index = questions.length + 1;
 
+    const rawLoc = typeof record.loc === 'string' ? record.loc.trim() : '';
+    const rawImg = typeof record.img === 'string' ? record.img.trim() : '';
+    const imageId =
+      rawImg && (!validImageIds || validImageIds.has(rawImg))
+        ? rawImg
+        : undefined;
+
     questions.push({
       id: `${prefix}-${index}-${hashString(`${question}\u0000${options.join('\u0000')}`)}`,
       question,
@@ -285,6 +347,8 @@ export function parseQuizBatchResponse(
           ? record.e.trim()
           : 'Đáp án này được suy ra trực tiếp từ nội dung tài liệu.',
       reference: typeof record.r === 'string' ? record.r.trim() : '',
+      ...(rawLoc ? { sourceLocation: rawLoc } : {}),
+      ...(imageId ? { imageId } : {}),
     });
   }
 

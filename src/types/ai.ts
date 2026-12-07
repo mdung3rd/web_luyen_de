@@ -19,6 +19,45 @@ export const TIME_LIMIT_OPTIONS: readonly TimeLimitMinutes[] = [
   10, 20, 30, 40, 50, 60, 70, 80, 90,
 ] as const;
 
+export const IMAGE_QUESTION_SUBJECTS = [
+  'Sinh Học',
+  'Địa Lý',
+  'Vật Lý',
+] as const;
+
+export function isImageQuestionSubject(subject: string): boolean {
+  const normalized = subject
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .trim();
+  return (
+    normalized.includes('sinh') ||
+    normalized.includes('dia') ||
+    normalized.includes('vat ly') ||
+    normalized.includes('vat li')
+  );
+}
+
+export interface ExtractedImageAsset {
+  id: string;
+  label: string;
+  dataUrl: string;
+  sha256: string;
+  pageOrSlide?: string;
+  captionHint?: string;
+}
+
+export interface DocumentSection {
+  id: string;
+  title: string;
+  pageHint?: string;
+  startOffset: number;
+  endOffset: number;
+  charCount: number;
+}
+
 export interface ProviderPreset {
   id: AiProviderId;
   label: string;
@@ -60,6 +99,8 @@ export interface CompactQuestion {
   d: 1 | 2 | 3;
   e: string;
   r: string;
+  loc?: string;
+  img?: string;
 }
 
 export interface QuizQuestion {
@@ -70,6 +111,9 @@ export interface QuizQuestion {
   difficulty: 'easy' | 'medium' | 'hard';
   explanation: string;
   reference: string;
+  sourceLocation?: string;
+  sourceExcerpt?: string;
+  imageId?: string;
 }
 
 export interface QuizSet {
@@ -85,6 +129,7 @@ export interface QuizSet {
   mode: QuizMode;
   language: QuestionLanguage;
   questions: QuizQuestion[];
+  assets?: Record<string, string>;
   tokenUsage: TokenUsage;
   insufficientSource?: boolean;
   insufficientNote?: string;
@@ -118,6 +163,8 @@ export interface AiGeneratePayload {
   language: QuestionLanguage;
   avoidStems?: string[];
   subjectHint?: string;
+  scopeHint?: string;
+  availableImages?: Array<{ id: string; desc: string }>;
 }
 
 export interface AiOcrPayload {
@@ -125,10 +172,22 @@ export interface AiOcrPayload {
   fileName?: string;
 }
 
+export interface AiScopePayload {
+  outline: Array<{ id: string; title: string; pageHint?: string }>;
+  instruction: string;
+}
+
 export interface AiRequestBody {
-  action: 'test' | 'ocr' | 'generate';
+  action: 'test' | 'ocr' | 'generate' | 'scope';
   providerConfig?: ClientProviderConfig;
-  payload?: AiGeneratePayload | AiOcrPayload;
+  payload?: AiGeneratePayload | AiOcrPayload | AiScopePayload;
+}
+
+export interface AiScopeResponse {
+  ok: true;
+  includeIds: string[];
+  usage: TokenUsage;
+  model: string;
 }
 
 export interface AiGenerateResponse {

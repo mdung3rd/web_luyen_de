@@ -73,9 +73,24 @@ export async function handleQuizzesRequest(
         ? quiz.shareId
         : crypto.randomUUID().replace(/-/g, '').slice(0, 10);
 
+    const usedImageIds = new Set(
+      quiz.questions
+        .map((q) => q.imageId)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+    );
+    const filteredAssets =
+      quiz.assets && usedImageIds.size > 0
+        ? Object.fromEntries(
+            Object.entries(quiz.assets).filter(([id]) => usedImageIds.has(id)),
+          )
+        : undefined;
+
     const sanitized: QuizSet = {
       ...quiz,
       shareId,
+      ...(filteredAssets && Object.keys(filteredAssets).length > 0
+        ? { assets: filteredAssets }
+        : { assets: undefined }),
       tokenUsage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
     };
 

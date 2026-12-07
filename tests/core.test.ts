@@ -2,17 +2,23 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   allocateMixedDifficulties,
   estimateTokenCount,
+  extractDocumentOutline,
   extractStemSignature,
+  filterTextByOutline,
+  findSourceExcerpt,
   normalizeExtractedText,
   planQuizBatches,
   splitIntoSemanticChunks,
   stripRepeatedPdfLines,
+  tryLocalScopeMatch,
 } from '../src/lib/textOptimizer';
+import { filterRepeatedLogoAssets } from '../src/lib/docImageExtractor';
 import {
   buildQuizSystemPrompt,
   buildQuizUserPrompt,
   computeBatchMaxTokens,
   parseQuizBatchResponse,
+  parseScopeResponse,
 } from '../netlify/functions/lib/prompts';
 import {
   callProviderChat,
@@ -29,7 +35,7 @@ import {
   handleQuizzesRequest,
   type BlobStoreLike,
 } from '../netlify/functions/quizzes';
-import type { QuizSet } from '../src/types/ai';
+import { isImageQuestionSubject, type QuizSet } from '../src/types/ai';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -112,7 +118,7 @@ describe('prompts', () => {
     (language) => {
       const prompt = buildQuizSystemPrompt(language);
       expect(prompt).toContain('<doc>');
-      expect(prompt.length).toBeLessThan(850);
+      expect(prompt.length).toBeLessThan(1150);
     },
   );
 
@@ -213,7 +219,7 @@ describe('providers', () => {
       apiKey: 'AIzaTest',
     });
     expect(byokCfg.baseUrl).toBe('https://generativelanguage.googleapis.com/v1beta');
-    expect(byokCfg.model).toBe('gemini-2.5-flash');
+    expect(byokCfg.model).toBe('gemini-3.5-flash-lite');
   });
 
   it('parses base64 data URLs cleanly', () => {
@@ -523,5 +529,153 @@ describe('shared quiz links API', () => {
     expect(
       extractShareIdFromLocation({ pathname: '/', search: `?de=${shareId}` }),
     ).toBe(shareId);
+  });
+
+  it('prunes unreferenced assets when saving shared quiz', async () => {
+    const map = new Map<string, QuizSet>();
+    const store: BlobStoreLike = {
+      getJson: async (key) => map.get(key) ?? null,
+      setJson: async (key, value) => {
+        map.set(key, value);
+      },
+    };
+    const sample: QuizSet = {
+      id: 'quiz-img',
+      title: 'Sinh học DNA',
+      subject: 'Sinh Học',
+      createdAt: 1700000000000,
+      sourceNames: ['dna.pdf'],
+      sourceSummary: 'Tóm tắt',
+      difficulty: 'easy',
+      timeLimitMinutes: 20,
+      mode: 'instant',
+      language: 'vi',
+      tokenUsage: { promptTokens: 10, completionTokens: 20, totalTokens: 30 },
+      assets: {
+        IMG_1: 'data:image/jpeg;base64,kept',
+        IMG_2: 'data:image/jpeg;base64,unused',
+      },
+      questions: [
+        {
+          id: 'q1',
+          question: 'Quan sát hình, đây là cấu trúc gì?',
+          options: ['DNA', 'RNA', 'Protein', 'Lipid'],
+          correctIndex: 0,
+          difficulty: 'easy',
+          explanation: 'Cấu trúc xoắn kép DNA.',
+          reference: 'Hình 1.1',
+          sourceLocation: 'Trang 2 · Mục I',
+          imageId: 'IMG_1',
+        },
+      ],
+    };
+
+    const postRes = await handleQuizzesRequest(
+      'POST',
+      '/api/quizzes',
+      JSON.stringify({ quiz: sample }),
+      store,
+    );
+    const { shareId } = postRes.data as { shareId: string };
+    const getRes = await handleQuizzesRequest('GET', `/api/quizzes?id=${shareId}`, null, store);
+    const loaded = (getRes.data as { quiz: QuizSet }).quiz;
+    expect(loaded.assets).toEqual({ IMG_1: 'data:image/jpeg;base64,kept' });
+    expect(loaded.questions[0].sourceLocation).toBe('Trang 2 · Mục I');
+  });
+});
+
+describe('image questions, document outline, scope filter & source hints', () => {
+  it('enables image questions only for Sinh Học, Địa Lý, and Vật Lý', () => {
+    expect(isImageQuestionSubject('Sinh Học')).toBe(true);
+    expect(isImageQuestionSubject('sinh hoc')).toBe(true);
+    expect(isImageQuestionSubject('Địa Lý')).toBe(true);
+    expect(isImageQuestionSubject('địa lí tự nhiên')).toBe(true);
+    expect(isImageQuestionSubject('Vật Lý 12')).toBe(true);
+    expect(isImageQuestionSubject('Toán')).toBe(false);
+    expect(isImageQuestionSubject('Tiếng Anh')).toBe(false);
+    expect(isImageQuestionSubject('Lịch Sử')).toBe(false);
+  });
+
+  it('extracts outline sections, matches local scope instructions, and filters text', () => {
+    const doc = [
+      '[Trang 1]',
+      'I. CHỨC NĂNG CỦA DNA',
+      'DNA mang, bảo quản và truyền đạt thông tin di truyền qua các thế hệ tế bào.',
+      '',
+      '[Trang 2]',
+      'II. TÁI BẢN DNA',
+      'Quá trình tái bản DNA bắt đầu tại điểm khởi đầu sao chép Ori theo nguyên tắc bổ sung.',
+      '',
+      '[Trang 3]',
+      'III. PHIÊN MÃ VÀ DỊCH MÃ',
+      'Thông tin trong DNA được truyền đạt sang mRNA qua phiên mã và dịch mã thành protein.',
+    ].join('\n');
+
+    const outline = extractDocumentOutline(doc);
+    expect(outline).toHaveLength(3);
+    expect(outline[0].pageHint).toBe('Trang 1');
+    expect(outline[1].title).toContain('TÁI BẢN DNA');
+
+    const includeIds = tryLocalScopeMatch(outline, 'Tạo bộ đề bao gồm nội dung phần I và II');
+    expect(includeIds).toEqual([outline[0].id, outline[1].id]);
+
+    const excludeIds = tryLocalScopeMatch(outline, 'bỏ qua phần III');
+    expect(excludeIds).toEqual([outline[0].id, outline[1].id]);
+
+    const filtered = filterTextByOutline(doc, outline, includeIds!);
+    expect(filtered).toContain('CHỨC NĂNG CỦA DNA');
+    expect(filtered).toContain('TÁI BẢN DNA');
+    expect(filtered).not.toContain('PHIÊN MÃ VÀ DỊCH MÃ');
+
+    const excerpt = findSourceExcerpt(doc, 'khởi đầu sao chép Ori', 'Trang 2 · Mục II');
+    expect(excerpt).toContain('Ori');
+  });
+
+  it('filters repeated logo hashes and keeps unique document figures', () => {
+    const assets = [
+      { id: '1', label: 'Logo p1', dataUrl: 'd1', sha256: 'logo-hash' },
+      { id: '2', label: 'DNA Fig', dataUrl: 'd2', sha256: 'dna-hash' },
+      { id: '3', label: 'Logo p2', dataUrl: 'd3', sha256: 'logo-hash' },
+      { id: '4', label: 'Map Fig', dataUrl: 'd4', sha256: 'map-hash' },
+    ];
+    const filtered = filterRepeatedLogoAssets(assets, 2, 12);
+    expect(filtered).toHaveLength(2);
+    expect(filtered.map((a) => a.id)).toEqual(['IMG_1', 'IMG_2']);
+    expect(filtered.map((a) => a.sha256)).toEqual(['dna-hash', 'map-hash']);
+  });
+
+  it('parses loc and validated img fields in quiz batch response and scope JSON', () => {
+    const raw = JSON.stringify({
+      items: [
+        {
+          q: 'Quan sát hình bên, điểm Ori có vai trò gì?',
+          o: ['Khởi đầu sao chép', 'Kết thúc dịch mã', 'Tổng hợp lipid', 'Phân giải ATP'],
+          a: 0,
+          d: 'e',
+          e: 'Điểm Ori là điểm khởi đầu sao chép DNA.',
+          r: 'điểm khởi đầu sao chép (Ori)',
+          loc: 'Trang 2 · Mục II.1',
+          img: 'IMG_1',
+        },
+        {
+          q: 'Câu hỏi có mã ảnh không hợp lệ',
+          o: ['A', 'B', 'C', 'D'],
+          a: 1,
+          d: 'm',
+          e: 'Giải thích ngắn.',
+          r: 'Trích dẫn',
+          loc: 'Trang 3',
+          img: 'IMG_99',
+        },
+      ],
+    });
+
+    const parsed = parseQuizBatchResponse(raw, 't', new Set(['IMG_1']));
+    expect(parsed.questions[0].sourceLocation).toBe('Trang 2 · Mục II.1');
+    expect(parsed.questions[0].imageId).toBe('IMG_1');
+    expect(parsed.questions[1].imageId).toBeUndefined();
+
+    const scope = parseScopeResponse('{"include":["sec-1","sec-2"]}', ['sec-1', 'sec-2', 'sec-3']);
+    expect(scope).toEqual(['sec-1', 'sec-2']);
   });
 });

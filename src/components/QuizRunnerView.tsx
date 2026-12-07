@@ -20,7 +20,9 @@ import {
   Send,
   Share2,
   SquareStack,
+  X,
   XCircle,
+  ZoomIn,
 } from 'lucide-react';
 import type { QuizAttempt, QuizMode, QuizQuestion, QuizSet } from '../types/ai';
 import RichContent from './RichContent';
@@ -70,6 +72,9 @@ export default function QuizRunnerView({
   const [filter, setFilter] = useState<Filter>('all');
   const [answers, setAnswers] = useState<Record<string, number>>({});
   const [flaggedIds, setFlaggedIds] = useState<string[]>([]);
+  const [openHintIds, setOpenHintIds] = useState<Set<string>>(() => new Set());
+  const [openExcerptIds, setOpenExcerptIds] = useState<Set<string>>(() => new Set());
+  const [zoomedImage, setZoomedImage] = useState<string | null>(null);
   const [currentIndex, setCurrentIndex] = useState(0);
   const [secondsLeft, setSecondsLeft] = useState(
     Math.max(60, (quiz.timeLimitMinutes || 30) * 60),
@@ -84,6 +89,9 @@ export default function QuizRunnerView({
     setMode(quiz.mode || 'instant');
     setAnswers({});
     setFlaggedIds([]);
+    setOpenHintIds(new Set());
+    setOpenExcerptIds(new Set());
+    setZoomedImage(null);
     setCurrentIndex(0);
     setSecondsLeft(Math.max(60, (quiz.timeLimitMinutes || 30) * 60));
     setElapsedSeconds(0);
@@ -249,11 +257,33 @@ export default function QuizRunnerView({
       .toString()
       .padStart(2, '0')}:${(seconds % 60).toString().padStart(2, '0')}`;
 
+  const toggleHint = (questionId: string) => {
+    setOpenHintIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(questionId)) next.delete(questionId);
+      else next.add(questionId);
+      return next;
+    });
+  };
+
+  const toggleExcerpt = (questionId: string) => {
+    setOpenExcerptIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(questionId)) next.delete(questionId);
+      else next.add(questionId);
+      return next;
+    });
+  };
+
   const renderQuestion = (question: QuizQuestion, index: number) => {
     const selected = answers[question.id];
     const reveal = submitted || (mode === 'instant' && selected !== undefined);
     const isCorrect = selected === question.correctIndex;
     const locked = submitted || (mode === 'instant' && selected !== undefined);
+    const hasDocHint = Boolean(question.sourceLocation || question.sourceExcerpt);
+    const hintOpen = openHintIds.has(question.id);
+    const excerptOpen = openExcerptIds.has(question.id);
+    const figureSrc = question.imageId ? quiz.assets?.[question.imageId] : undefined;
 
     return (
       <article
@@ -270,6 +300,20 @@ export default function QuizRunnerView({
               <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface-bg)] px-2.5 py-0.5 font-medium text-[var(--ink-muted)]">
                 {DIFFICULTY_TEXT[question.difficulty]}
               </span>
+              {hasDocHint && (
+                <button
+                  type="button"
+                  onClick={() => toggleHint(question.id)}
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition ${
+                    hintOpen
+                      ? 'border-[var(--accent-primary)] bg-[var(--accent-tint)] text-[var(--accent-primary)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--surface-bg)] text-[var(--ink-muted)] hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)]'
+                  }`}
+                >
+                  <BookOpen size={11} />
+                  Hướng dẫn tra tài liệu
+                </button>
+              )}
             </div>
             <div className="mt-2.5 text-[16px] font-medium leading-relaxed text-[var(--ink-primary)]">
               <RichContent text={question.question} />
@@ -289,6 +333,53 @@ export default function QuizRunnerView({
             <Flag size={16} />
           </button>
         </div>
+
+        {hasDocHint && hintOpen && (
+          <div className="mb-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-bg)] px-3.5 py-2.5 text-xs text-[var(--ink-secondary)]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="m-0">
+                <span className="font-semibold text-[var(--accent-primary)]">
+                  Vị trí trong tài liệu:
+                </span>{' '}
+                {question.sourceLocation || 'Xem trích đoạn liên quan bên dưới'}
+              </p>
+              {question.sourceExcerpt && (
+                <button
+                  type="button"
+                  onClick={() => toggleExcerpt(question.id)}
+                  className="shrink-0 font-medium text-[var(--accent-primary)] hover:underline"
+                >
+                  {excerptOpen ? 'Ẩn trích đoạn gốc' : 'Xem trích đoạn gốc'}
+                </button>
+              )}
+            </div>
+            {question.sourceExcerpt && excerptOpen && (
+              <div className="mt-2 border-t border-[var(--border-subtle)] pt-2 leading-relaxed text-[var(--ink-primary)]">
+                <RichContent text={question.sourceExcerpt} />
+              </div>
+            )}
+          </div>
+        )}
+
+        {figureSrc && (
+          <figure className="mb-4 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-bg)] p-2.5 text-center">
+            <button
+              type="button"
+              onClick={() => setZoomedImage(figureSrc)}
+              className="group relative mx-auto block cursor-zoom-in focus:outline-none"
+              aria-label="Phóng to hình minh họa"
+            >
+              <img
+                src={figureSrc}
+                alt={`Hình minh họa cho câu ${index + 1}`}
+                className="mx-auto max-h-72 w-auto rounded-lg object-contain"
+              />
+              <span className="mt-1.5 inline-flex items-center gap-1 text-[11px] text-[var(--ink-muted)] group-hover:text-[var(--accent-primary)]">
+                <ZoomIn size={12} /> Bấm vào hình để phóng to
+              </span>
+            </button>
+          </figure>
+        )}
 
         <div className="space-y-2.5">
           {question.options.map((option, optionIndex) => {
@@ -691,6 +782,31 @@ export default function QuizRunnerView({
           </p>
         </aside>
       </div>
+
+      {zoomedImage && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Xem ảnh phóng to"
+          onClick={() => setZoomedImage(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs"
+        >
+          <button
+            type="button"
+            onClick={() => setZoomedImage(null)}
+            aria-label="Đóng ảnh phóng to"
+            className="absolute top-4 right-4 rounded-full bg-white/15 p-2 text-white transition hover:bg-white/25"
+          >
+            <X size={22} />
+          </button>
+          <img
+            src={zoomedImage}
+            alt="Hình minh họa phóng to"
+            onClick={(event) => event.stopPropagation()}
+            className="max-h-[90vh] max-w-[92vw] rounded-xl object-contain shadow-2xl"
+          />
+        </div>
+      )}
     </main>
   );
 }

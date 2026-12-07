@@ -1,4 +1,8 @@
-import type { DifficultyLevel, BatchDifficultyCounts } from '../types/ai';
+import type {
+  DifficultyLevel,
+  BatchDifficultyCounts,
+  DocumentSection,
+} from '../types/ai';
 
 export function normalizeExtractedText(raw: string): string {
   return raw
@@ -296,4 +300,237 @@ export function extractStemSignature(question: string): string {
     .filter(Boolean)
     .slice(0, 8)
     .join(' ');
+}
+
+function normalizeVietnamese(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'd')
+    .toLowerCase();
+}
+
+export function extractDocumentOutline(text: string): DocumentSection[] {
+  const headings: Array<{ title: string; pageHint?: string; startOffset: number }> = [];
+  let pageHint: string | undefined;
+  let offset = 0;
+
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim();
+    const marker = trimmed.match(/^\[(Trang|Slide)\s+(\d+)\]/i);
+    if (marker) {
+      pageHint = `${marker[1][0].toUpperCase()}${marker[1].slice(1).toLowerCase()} ${marker[2]}`;
+    }
+
+    const isTopLevel =
+      /^(?:CHỦ ĐỀ|CHƯƠNG|PHẦN|NỘI DUNG|BÀI|TOPIC|CHAPTER|UNIT|PART)\s+[\dIVXLCDM]+/i.test(
+        trimmed,
+      );
+    const isHeading =
+      isTopLevel ||
+      /^[IVXLCDM]+\.\s+\S.{2,110}$/.test(trimmed) ||
+      /^#{1,3}\s+\S.{1,110}$/.test(trimmed) ||
+      /^\[Slide\s+\d+\]/i.test(trimmed);
+
+    if (
+      isHeading &&
+      trimmed.length <= 130 &&
+      (!trimmed.endsWith('.') || isTopLevel)
+    ) {
+      headings.push({
+        title: trimmed.replace(/^#{1,3}\s+/, ''),
+        pageHint,
+        startOffset: offset,
+      });
+    }
+    offset += line.length + 1;
+  }
+
+  const kept =
+    headings.length > 36
+      ? headings.filter((h) =>
+          /^(?:CHỦ ĐỀ|CHƯƠNG|PHẦN|BÀI|TOPIC|CHAPTER|UNIT|PART)\s+/i.test(h.title) ||
+          /^[IVXLCDM]+\.\s+/.test(h.title),
+        )
+      : headings;
+
+  if (kept.length < 2) return [];
+
+  return kept.map((heading, index) => {
+    const endOffset = kept[index + 1]?.startOffset ?? text.length;
+    return {
+      id: `sec-${index + 1}`,
+      title: heading.title,
+      pageHint: heading.pageHint,
+      startOffset: heading.startOffset,
+      endOffset,
+      charCount: Math.max(0, endOffset - heading.startOffset),
+    };
+  });
+}
+
+export function filterTextByOutline(
+  text: string,
+  sections: DocumentSection[],
+  selectedIds: string[],
+): string {
+  if (selectedIds.length === 0 || sections.length === 0) return text;
+
+  const selected = new Set(selectedIds);
+  const parts = sections
+    .filter((section) => selected.has(section.id))
+    .map((section) => {
+      const prefix = section.pageHint ? `[${section.pageHint}]\n` : '';
+      return `${prefix}${text.slice(section.startOffset, section.endOffset).trim()}`;
+    })
+    .filter(Boolean);
+
+  return parts.length > 0 ? parts.join('\n\n') : text;
+}
+
+const SCOPE_STOPWORDS = new Set([
+  'tao', 'bo', 'de', 'cau', 'hoi', 'bao', 'gom', 'noi', 'dung', 'cua', 'cac',
+  'phan', 'chu', 'chuong', 'bai', 'muc', 'chi', 'lay', 'khong', 'qua', 'tru',
+  'ngoai', 'nhung', 'lien', 'quan', 'den', 'con', 'lai', 'thi', 'va', 'hoac',
+  'voi', 'trong', 'tai', 'lieu', 'nay', 've', 'skip', 'exclude', 'only',
+]);
+
+export function tryLocalScopeMatch(
+  sections: DocumentSection[],
+  instruction: string,
+): string[] | null {
+  if (sections.length === 0 || !instruction.trim()) return null;
+
+  const normInst = normalizeVietnamese(instruction);
+  const excludePattern = /\b(?:bo qua|khong lay|khong tao|tru|ngoai tru|skip|exclude)\b/;
+  const hasExclusion = excludePattern.test(normInst);
+  const hasInclusion = /\b(?:chi|bao gom|gom|phan|chu de|chuong|bai|muc|slide|noi dung)\b/.test(
+    normInst,
+  );
+  if (!hasExclusion && !hasInclusion) return null;
+
+  const clauses = normInst
+    .split(/(?=\b(?:bo qua|khong lay|khong tao|tru|ngoai tru|skip|exclude)\b)|[;\n]+|\bnhung\b/)
+    .map((c) => c.trim())
+    .filter(Boolean);
+
+  const numPat = '(?:\\d+|[ivxlcdm]+)';
+  const kwPat = '(chu de|chuong|phan|noi dung|bai|topic|chapter|unit|part|section|slide|muc)';
+
+  const matchClause = (clause: string): Set<string> => {
+    const hits = new Set<string>();
+    const refRegex = new RegExp(
+      `${kwPat}\\s+(${numPat}(?:\\s*(?:,|va|and|&|/|-)\\s*${numPat})*)`,
+      'gi',
+    );
+    let m: RegExpExecArray | null;
+
+    while ((m = refRegex.exec(clause))) {
+      const kw = m[1];
+      const values = m[2].match(new RegExp(numPat, 'gi')) ?? [];
+      for (const rawVal of values) {
+        const val = rawVal.toLowerCase();
+        for (const section of sections) {
+          const title = normalizeVietnamese(section.title);
+          const leadingNum = title.match(/\b(?:\d+|[ivxlcdm]+)\b/g) ?? [];
+          const kwMatch =
+            kw === 'phan' || kw === 'muc'
+              ? title.includes(kw) || /^[ivxlcdm]+\./.test(title)
+              : title.includes(kw);
+          if (kwMatch && leadingNum.some((n) => n === val)) {
+            hits.add(section.id);
+          }
+        }
+      }
+    }
+
+    const leftover = clause.replace(refRegex, ' ');
+    const words = (leftover.match(/[a-z0-9]+/g) ?? []).filter(
+      (w) => w.length >= 4 && !SCOPE_STOPWORDS.has(w),
+    );
+    for (const word of words) {
+      for (const section of sections) {
+        if (normalizeVietnamese(section.title).includes(word)) {
+          hits.add(section.id);
+        }
+      }
+    }
+
+    return hits;
+  };
+
+  const includeClauses: string[] = [];
+  const excludeClauses: string[] = [];
+  for (const clause of clauses) {
+    if (excludePattern.test(clause)) excludeClauses.push(clause);
+    else includeClauses.push(clause);
+  }
+
+  const included = new Set<string>();
+  if (includeClauses.length > 0) {
+    for (const c of includeClauses) {
+      for (const id of matchClause(c)) included.add(id);
+    }
+  }
+  if (included.size === 0 && hasExclusion) {
+    for (const section of sections) included.add(section.id);
+  }
+  for (const c of excludeClauses) {
+    for (const id of matchClause(c)) included.delete(id);
+  }
+
+  const result = sections.filter((s) => included.has(s.id)).map((s) => s.id);
+  return result.length > 0 && result.length < sections.length ? result : null;
+}
+
+export function findSourceExcerpt(
+  fullText: string,
+  reference: string,
+  location?: string,
+): string {
+  const cleanTokens = (value: string) =>
+    normalizeVietnamese(value)
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length > 1);
+
+  let paragraphs = fullText
+    .split(/\n\s*\n+/)
+    .map((p) => p.trim())
+    .filter((p) => p.length >= 15);
+
+  if (paragraphs.length <= 1 && fullText.length > 420) {
+    paragraphs = [];
+    for (let start = 0; start < fullText.length; start += 340) {
+      paragraphs.push(fullText.slice(start, start + 420).trim());
+    }
+  }
+
+  const refNorm = cleanTokens(reference).join(' ');
+  const refWords = cleanTokens(reference);
+  const locWords = cleanTokens(location ?? '');
+  let best = '';
+  let bestScore = 0;
+
+  for (const paragraph of paragraphs) {
+    const pNorm = cleanTokens(paragraph).join(' ');
+    let score = 0;
+    for (const w of refWords) {
+      if (pNorm.includes(w)) score += 3;
+    }
+    for (const w of locWords) {
+      if (pNorm.includes(w)) score += 1;
+    }
+    if (refNorm.length >= 6 && pNorm.includes(refNorm)) {
+      score += 12;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = paragraph;
+    }
+  }
+
+  if (bestScore === 0) return '';
+  return best.length <= 420 ? best : `${best.slice(0, 419).trimEnd()}…`;
 }

@@ -1,25 +1,32 @@
-import type {
-  AiGenerateResponse,
-  AiOcrResponse,
-  AiRequestBody,
-  AiTestResponse,
-  ClientProviderConfig,
-  DifficultyLevel,
-  QuestionLanguage,
-  QuizMode,
-  QuizQuestion,
-  QuizSet,
-  TimeLimitMinutes,
-  TokenUsage,
+import {
+  isImageQuestionSubject,
+  type AiGenerateResponse,
+  type AiOcrResponse,
+  type AiRequestBody,
+  type AiScopeResponse,
+  type AiTestResponse,
+  type ClientProviderConfig,
+  type DifficultyLevel,
+  type ExtractedImageAsset,
+  type QuestionLanguage,
+  type QuizMode,
+  type QuizQuestion,
+  type QuizSet,
+  type TimeLimitMinutes,
+  type TokenUsage,
 } from '../types/ai';
 import type { ParsedDocument } from './docParsers';
 import { runLocalOcr } from './localOcr';
 import { addSessionTokenUsage, getCachedOcr, setCachedOcr } from './storage';
 import {
+  extractDocumentOutline,
   extractStemSignature,
+  filterTextByOutline,
+  findSourceExcerpt,
   normalizeExtractedText,
   planQuizBatches,
   splitIntoSemanticChunks,
+  tryLocalScopeMatch,
 } from './textOptimizer';
 
 const SERVER_BUSY_MESSAGE =
@@ -168,6 +175,9 @@ export interface GenerateQuizOptions {
   language: QuestionLanguage;
   useLocalOcr: boolean;
   providerConfig: ClientProviderConfig;
+  scopePrompt?: string;
+  selectedSectionIds?: string[];
+  selectedAssets?: ExtractedImageAsset[];
   onProgress?: (progress: {
     stage: string;
     current: number;
@@ -221,6 +231,7 @@ export async function generateQuizFromSources(
   let combinedText = textParts.join('\n\n');
   let usage: TokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
 
+  const ocrSummaryBySha = new Map<string, string>();
   const images = options.documents.flatMap((doc) => doc.pendingImages);
   if (images.length > 0) {
     let completedImages = 0;
@@ -278,6 +289,13 @@ export async function generateQuizFromSources(
         tokensUsed: usage.totalTokens,
       });
 
+      if (ocrText.trim()) {
+        ocrSummaryBySha.set(
+          image.sha256,
+          ocrText.trim().replace(/\s+/g, ' ').slice(0, 140),
+        );
+      }
+
       return ocrText.trim() ? `[Nội dung ảnh: ${image.label}]\n${ocrText.trim()}` : '';
     });
 
@@ -289,8 +307,75 @@ export async function generateQuizFromSources(
     }
   }
 
-  combinedText = normalizeExtractedText(combinedText);
-  const chunks = splitIntoSemanticChunks(combinedText, 6400);
+  const fullNormalizedText = normalizeExtractedText(combinedText);
+  let workingText = fullNormalizedText;
+  const trimmedScope = options.scopePrompt?.trim() ?? '';
+  const outline = extractDocumentOutline(fullNormalizedText);
+
+  if (options.selectedSectionIds && options.selectedSectionIds.length > 0 && outline.length > 0) {
+    const filtered = filterTextByOutline(fullNormalizedText, outline, options.selectedSectionIds);
+    if (filtered.trim().length >= 80) {
+      workingText = filtered;
+    }
+  } else if (trimmedScope && outline.length >= 2) {
+    let matchedIds = tryLocalScopeMatch(outline, trimmedScope);
+    if (matchedIds === null) {
+      options.onProgress?.({
+        stage: 'Đang xác định phạm vi nội dung theo yêu cầu…',
+        current: 0,
+        total: 1,
+        tokensUsed: usage.totalTokens,
+      });
+      try {
+        const scopeRes = await callAiEndpoint<AiScopeResponse>(
+          {
+            action: 'scope',
+            providerConfig: options.providerConfig,
+            payload: {
+              outline: outline.map(({ id, title, pageHint }) => ({ id, title, pageHint })),
+              instruction: trimmedScope,
+            },
+          },
+          options.signal,
+          1,
+        );
+        usage = addUsage(usage, scopeRes.usage);
+        addSessionTokenUsage(scopeRes.usage);
+        matchedIds = scopeRes.includeIds;
+      } catch {
+        // Non-fatal: fall back to passing scopeHint directly to question generation
+        matchedIds = [];
+      }
+    }
+    if (matchedIds && matchedIds.length > 0) {
+      const filtered = filterTextByOutline(fullNormalizedText, outline, matchedIds);
+      if (filtered.trim().length >= 80) {
+        workingText = filtered;
+      }
+    }
+  }
+
+  const allowImageQuestions = isImageQuestionSubject(options.subject);
+  const activeAssetMap = new Map<string, ExtractedImageAsset>();
+  const availableImages: Array<{ id: string; desc: string }> = [];
+  if (allowImageQuestions && options.selectedAssets && options.selectedAssets.length > 0) {
+    const capped = options.selectedAssets.slice(0, 12);
+    capped.forEach((asset, idx) => {
+      const normalizedId = `IMG_${idx + 1}`;
+      activeAssetMap.set(normalizedId, asset);
+      const ocrHint = ocrSummaryBySha.get(asset.sha256);
+      const descParts = [
+        asset.pageOrSlide,
+        ocrHint || asset.captionHint || asset.label,
+      ].filter(Boolean);
+      availableImages.push({
+        id: normalizedId,
+        desc: descParts.join(' — ').slice(0, 160),
+      });
+    });
+  }
+
+  const chunks = splitIntoSemanticChunks(workingText, 6400);
   if (!chunks.length) {
     throw new Error('Không đọc được nội dung chữ nào từ tài liệu để tạo câu hỏi.');
   }
@@ -336,6 +421,8 @@ export async function generateQuizFromSources(
             language: options.language,
             avoidStems: [...avoidStems],
             subjectHint: options.subject.trim() || undefined,
+            scopeHint: trimmedScope || undefined,
+            availableImages: availableImages.length > 0 ? availableImages : undefined,
           },
         },
         options.signal,
@@ -375,7 +462,16 @@ export async function generateQuizFromSources(
     });
   }
 
-  const selectedQuestions = questions.slice(0, options.questionCount);
+  const selectedQuestions = questions.slice(0, options.questionCount).map((q) => {
+    const validImageId = q.imageId && activeAssetMap.has(q.imageId) ? q.imageId : undefined;
+    const excerpt =
+      q.sourceExcerpt || findSourceExcerpt(fullNormalizedText, q.reference, q.sourceLocation);
+    return {
+      ...q,
+      imageId: validImageId,
+      sourceExcerpt: excerpt,
+    };
+  });
   if (selectedQuestions.length === 0) {
     if (lastBatchError instanceof Error) {
       throw lastBatchError;
@@ -384,6 +480,17 @@ export async function generateQuizFromSources(
       'Tài liệu chưa đủ dữ kiện rõ ràng để tạo câu hỏi bám sát nội dung.',
     );
   }
+
+  const referencedAssets: Record<string, string> = {};
+  for (const q of selectedQuestions) {
+    if (q.imageId) {
+      const asset = activeAssetMap.get(q.imageId);
+      if (asset) {
+        referencedAssets[q.imageId] = asset.dataUrl;
+      }
+    }
+  }
+  const hasReferencedAssets = Object.keys(referencedAssets).length > 0;
 
   const sourceNames = options.documents.map((doc) => doc.name);
   if (options.pastedText.trim()) {
@@ -399,12 +506,13 @@ export async function generateQuizFromSources(
     subject: options.subject.trim() || 'Tổng hợp',
     createdAt: Date.now(),
     sourceNames,
-    sourceSummary: combinedText.slice(0, 260),
+    sourceSummary: workingText.slice(0, 260),
     difficulty: options.difficulty,
     timeLimitMinutes: options.timeLimitMinutes,
     mode: options.mode,
     language: options.language,
     questions: selectedQuestions,
+    assets: hasReferencedAssets ? referencedAssets : undefined,
     tokenUsage: usage,
     insufficientSource: selectedQuestions.length < options.questionCount || insufficientSource,
     insufficientNote:

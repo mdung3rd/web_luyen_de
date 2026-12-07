@@ -1,7 +1,8 @@
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, DragEvent } from 'react';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   Clock,
   Eye,
@@ -10,6 +11,7 @@ import {
   FileText,
   Image,
   Loader2,
+  MessageSquareText,
   Presentation,
   ShieldCheck,
   Sliders,
@@ -21,18 +23,20 @@ import {
 import type {
   ClientProviderConfig,
   DifficultyLevel,
+  ExtractedImageAsset,
   QuestionLanguage,
   QuizMode,
   QuizSet,
   TimeLimitMinutes,
 } from '../types/ai';
-import { TIME_LIMIT_OPTIONS } from '../types/ai';
+import { isImageQuestionSubject, TIME_LIMIT_OPTIONS } from '../types/ai';
 import {
   parseUploadedFile,
   SUPPORTED_ACCEPT_ATTR,
 } from '../lib/docParsers';
 import type { ParsedDocument } from '../lib/docParsers';
 import { generateQuizFromSources } from '../lib/quizGenerator';
+import { extractDocumentOutline } from '../lib/textOptimizer';
 
 interface UploadSetupViewProps {
   providerConfig: ClientProviderConfig;
@@ -100,6 +104,11 @@ export default function UploadSetupView({
   const [timeLimitMinutes, setTimeLimitMinutes] = useState<TimeLimitMinutes>(30);
   const [mode, setMode] = useState<QuizMode>('instant');
   const [language, setLanguage] = useState<QuestionLanguage>('auto');
+  const [scopePrompt, setScopePrompt] = useState('');
+  const [selectedSectionIds, setSelectedSectionIds] = useState<string[]>([]);
+  const [excludedAssetShas, setExcludedAssetShas] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [showPreview, setShowPreview] = useState(false);
   const [dragging, setDragging] = useState(false);
 
@@ -113,12 +122,60 @@ export default function UploadSetupView({
   });
   const [error, setError] = useState('');
 
-  const combinedText = [
-    ...documents.map((doc) => doc.extractedText),
-    pastedText.trim(),
-  ]
-    .filter(Boolean)
-    .join('\n\n');
+  const combinedText = useMemo(
+    () =>
+      [...documents.map((doc) => doc.extractedText), pastedText.trim()]
+        .filter(Boolean)
+        .join('\n\n'),
+    [documents, pastedText],
+  );
+
+  const outline = useMemo(
+    () => extractDocumentOutline(combinedText),
+    [combinedText],
+  );
+
+  const validSelectedSectionIds = useMemo(() => {
+    const validSet = new Set(outline.map((sec) => sec.id));
+    return selectedSectionIds.filter((id) => validSet.has(id));
+  }, [outline, selectedSectionIds]);
+
+  const allExtractedAssets = useMemo(() => {
+    const seen = new Set<string>();
+    const list: ExtractedImageAsset[] = [];
+    for (const doc of documents) {
+      for (const asset of doc.extractedAssets ?? []) {
+        if (seen.has(asset.sha256)) continue;
+        seen.add(asset.sha256);
+        list.push(asset);
+      }
+    }
+    return list.slice(0, 12);
+  }, [documents]);
+
+  const selectedAssets = useMemo(
+    () => allExtractedAssets.filter((asset) => !excludedAssetShas.has(asset.sha256)),
+    [allExtractedAssets, excludedAssetShas],
+  );
+
+  const supportsImageQuestions = isImageQuestionSubject(subject);
+
+  function toggleSection(sectionId: string) {
+    setSelectedSectionIds((current) =>
+      current.includes(sectionId)
+        ? current.filter((id) => id !== sectionId)
+        : [...current, sectionId],
+    );
+  }
+
+  function toggleAsset(sha256: string) {
+    setExcludedAssetShas((current) => {
+      const next = new Set(current);
+      if (next.has(sha256)) next.delete(sha256);
+      else next.add(sha256);
+      return next;
+    });
+  }
 
   const totalChars = combinedText.length;
   const totalPendingImages = documents.reduce(
@@ -193,6 +250,10 @@ export default function UploadSetupView({
         language,
         useLocalOcr: false,
         providerConfig,
+        scopePrompt: scopePrompt.trim() || undefined,
+        selectedSectionIds:
+          validSelectedSectionIds.length > 0 ? validSelectedSectionIds : undefined,
+        selectedAssets: supportsImageQuestions ? selectedAssets : undefined,
         signal: controller.signal,
         onProgress: (info) => setProgressInfo(info),
       });
@@ -389,8 +450,74 @@ export default function UploadSetupView({
           </div>
         </section>
 
-        {/* Cột phải: Cấu hình đề */}
+        {/* Cột phải: Phạm vi ôn tập + Cấu hình đề */}
         <section className="space-y-5 lg:col-span-6">
+          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-card)] p-5 shadow-xs">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <label
+                htmlFor="scope-prompt"
+                className="flex items-center gap-2 text-sm font-semibold text-[var(--ink-primary)]"
+              >
+                <MessageSquareText size={16} className="text-[var(--accent-primary)]" />
+                Chọn phạm vi nội dung ôn tập (tùy chọn)
+              </label>
+              {(scopePrompt.trim() || validSelectedSectionIds.length > 0) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setScopePrompt('');
+                    setSelectedSectionIds([]);
+                  }}
+                  className="text-xs font-medium text-[var(--accent-primary)] hover:underline"
+                >
+                  Đặt lại toàn bộ
+                </button>
+              )}
+            </div>
+            <textarea
+              id="scope-prompt"
+              value={scopePrompt}
+              onChange={(event) => setScopePrompt(event.target.value)}
+              rows={2}
+              placeholder="Ví dụ: Tạo bộ đề bao gồm nội dung của phần I, II — hoặc: bỏ qua Chương 3. Để trống để tạo từ cả tài liệu."
+              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-bg)] px-3 py-2 text-sm text-[var(--ink-primary)] outline-none focus:border-[var(--accent-primary)]"
+            />
+            {outline.length > 0 && (
+              <div className="mt-2.5">
+                <p className="mb-1.5 text-xs font-medium text-[var(--ink-muted)]">
+                  Mục lục phát hiện trong tài liệu (bấm để chọn nhanh):
+                </p>
+                <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto pr-1">
+                  {outline.map((sec) => {
+                    const active = validSelectedSectionIds.includes(sec.id);
+                    return (
+                      <button
+                        key={sec.id}
+                        type="button"
+                        onClick={() => toggleSection(sec.id)}
+                        className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs transition ${
+                          active
+                            ? 'border-[var(--accent-primary)] bg-[var(--accent-tint)] font-medium text-[var(--accent-primary)]'
+                            : 'border-[var(--border-subtle)] bg-[var(--surface-bg)] text-[var(--ink-secondary)] hover:border-[var(--accent-primary)]'
+                        }`}
+                      >
+                        {active && <Check size={12} />}
+                        <span className="max-w-[200px] truncate">{sec.title}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+            <p className="mt-2 text-xs text-[var(--ink-muted)]">
+              {validSelectedSectionIds.length > 0
+                ? `Đang chọn ${validSelectedSectionIds.length}/${outline.length} phần trong mục lục.`
+                : scopePrompt.trim()
+                  ? 'Hệ thống sẽ chỉ tạo câu hỏi trong phạm vi bạn vừa yêu cầu.'
+                  : 'Mặc định: Tạo câu hỏi dựa trên toàn bộ tài liệu.'}
+            </p>
+          </div>
+
           <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-card)] p-5 shadow-xs">
             <h2 className="font-display mb-4 text-xl font-semibold text-[var(--ink-primary)]">
               2. Cấu hình đề luyện tập
@@ -449,6 +576,53 @@ export default function UploadSetupView({
                 );
               })}
             </div>
+
+            {supportsImageQuestions && allExtractedAssets.length > 0 && (
+              <div className="mt-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-bg)] p-3">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--ink-primary)]">
+                    <Image size={14} className="text-[var(--accent-primary)]" />
+                    Hình ảnh dùng cho câu hỏi ({selectedAssets.length}/{allExtractedAssets.length})
+                  </span>
+                  <span className="text-[11px] text-[var(--ink-muted)]">
+                    Bấm vào ảnh để bật/tắt · Đã tự lọc logo lặp lại
+                  </span>
+                </div>
+                <div className="flex gap-2 overflow-x-auto pb-1">
+                  {allExtractedAssets.map((asset, idx) => {
+                    const included = !excludedAssetShas.has(asset.sha256);
+                    return (
+                      <button
+                        key={asset.sha256}
+                        type="button"
+                        onClick={() => toggleAsset(asset.sha256)}
+                        title={asset.captionHint || asset.label}
+                        className={`group relative shrink-0 overflow-hidden rounded-lg border-2 transition ${
+                          included
+                            ? 'border-[var(--accent-primary)] opacity-100'
+                            : 'border-[var(--border-subtle)] opacity-45 grayscale'
+                        }`}
+                      >
+                        <img
+                          src={asset.dataUrl}
+                          alt={asset.label}
+                          className="h-16 w-22 object-cover"
+                        />
+                        <span
+                          className={`absolute top-1 right-1 flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold ${
+                            included
+                              ? 'bg-[var(--accent-primary)] text-white'
+                              : 'bg-[var(--surface-card)] text-[var(--ink-muted)]'
+                          }`}
+                        >
+                          {included ? <Check size={10} /> : idx + 1}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* Số câu hỏi 1..100 */}
             <div className="mt-5 border-t border-[var(--border-subtle)] pt-4">
